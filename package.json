@@ -4,10 +4,11 @@
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "dev": "nodemon index.js",
-    "start": "node index.js",
-    "worker": "node worker.js",
-     "swagger": "node ./src/utils/swagger.js"
+    "dev": "nodemon src/index.js",
+    "start": "node src/index.js",
+    "build": "node --check src/index.js && node --check src/app.js",
+    "worker": "node src/bullmq/worker.js",
+    "swagger": "node ./src/utils/swagger.js"
   },
   "author": "",
   "license": "ISC",
@@ -15,11 +16,11 @@
   "dependencies": {
     "@bull-board/api": "^6.16.2",
     "@bull-board/express": "^6.16.2",
-    "@google/generative-ai": "^0.24.1",
+    "@google/genai": "^3.12.0",
     "@langchain/langgraph": "^1.2.9",
     "arctic": "^3.7.0",
     "axios": "^1.13.2",
-    "bcrypt": "^6.0.0",
+    "bcryptjs": "^3.0.3",
     "bullmq": "^5.66.2",
     "cloudinary": "^2.8.0",
     "cookie-parser": "^1.4.7",

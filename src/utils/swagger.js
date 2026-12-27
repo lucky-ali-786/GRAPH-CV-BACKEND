@@ -1,21 +1,22 @@
-import swaggerAutogen from 'swagger-autogen';
-import dotenv from 'dotenv';
+import swaggerAutogen from "swagger-autogen";
+import dotenv from "dotenv";
+
 dotenv.config();
 
-// Determine if running in production (Render) or local
-const isProduction = process.env.NODE_ENV === 'production';
+const isProduction = process.env.NODE_ENV === "production";
 
 const doc = {
   info: {
-    title: 'Graph CV API 🚀',
-    description: 'API documentation for Graph CV: AI-Powered Resume Roaster & ATS Evaluator'
+    title: "Graph CV API v2",
+    version: "2.0.0",
+    description:
+      "Multi-agent resume intelligence API powered by Adaption AI, LangGraph, BullMQ, MongoDB, and Redis Pub/Sub SSE streaming",
   },
-  // Exact Render URL without http:// or https://
-  host: isProduction ? 'graphcv-api.onrender.com' : 'localhost:8000',
-  schemes: isProduction ? ['https'] : ['http'],
+  host: isProduction ? "graphcv-api.onrender.com" : "localhost:3000",
+  schemes: isProduction ? ["https"] : ["http"],
 };
 
-const outputFile = './swagger-output.json';
-const routes = ['../app.js']; 
+const outputFile = "./swagger-output.json";
+const routes = ["../app.js"];
 
 swaggerAutogen()(outputFile, routes, doc);
