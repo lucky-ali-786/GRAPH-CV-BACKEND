@@ -10,7 +10,7 @@ const ALLOWED_MIME_TYPES = new Map([
   ["image/png", ".png"],
   ["image/webp", ".webp"],
 ]);
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 
 if (!fs.existsSync(TEMP_DIR)) {
   fs.mkdirSync(TEMP_DIR, { recursive: true });

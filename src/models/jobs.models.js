@@ -16,16 +16,6 @@ const NodeProgressSchema = new Schema(
   { _id: false }
 );
 
-const MentorNoteSchema = new Schema(
-  {
-    authorName: { type: String, required: true, trim: true, maxlength: 80 },
-    section: { type: String, default: "General", trim: true, maxlength: 80 },
-    note: { type: String, required: true, trim: true, maxlength: 600 },
-    createdAt: { type: Date, default: Date.now },
-  },
-  { _id: true }
-);
-
 const JobSchema = new Schema(
   {
     user: {
@@ -39,57 +29,48 @@ const JobSchema = new Schema(
       unique: true,
       index: true,
     },
+    resume: {
+      type: Schema.Types.ObjectId,
+      ref: "Resume",
+      default: null,
+    },
+    type: {
+      type: String,
+      required: true,
+      enum: [
+        "resume-skill-extract",
+        "latex-convert",
+        "ats-evaluation",
+        "ats-enhancement",
+        "roast",
+      ],
+    },
+    mode: {
+      type: String,
+      enum: ["normal", "jd-tailored", null],
+      default: null,
+    },
     status: {
       type: String,
       enum: ["WAITING", "ACTIVE", "COMPLETED", "FAILED"],
       default: "WAITING",
     },
-    type: {
-      type: String,
-      enum: [
-        "roast",
-        "resume-evaluation",
-        "resume-enhancement",
-        "proof-audit",
-        "interview-brief",
-        "version-compare",
-        "claim-audit",
-        "interview-prep",
-        "resume-compare",
-      ],
-      required: true,
-    },
-    blueprintId: {
-      type: Schema.Types.ObjectId,
-      ref: "ResumeBlueprint",
-      default: null,
-    },
-    secondaryBlueprintId: {
-      type: Schema.Types.ObjectId,
-      ref: "ResumeBlueprint",
-      default: null,
-    },
     resumeLinkUsed: {
       type: String,
       required: true,
     },
-    secondaryResumeLink: {
+    jdImageUrl: {
       type: String,
-      default: "",
+      default: null,
     },
-    jd: {
+    jdExtractedText: {
       type: String,
-      default: "",
-    },
-    jdText: {
-      type: String,
-      default: "",
-      maxlength: 8000,
+      default: null,
     },
     inputMeta: {
+      resumeName: { type: String, default: "" },
       targetRole: { type: String, default: "" },
-      trackName: { type: String, default: "Default Resume" },
-      creditCost: { type: Number, default: 1 },
+      creditCost: { type: Number, default: 0 },
       creditRefunded: { type: Boolean, default: false },
     },
     nodeProgress: {
@@ -102,20 +83,6 @@ const JobSchema = new Schema(
       promptTokens: { type: Number, default: 0 },
       completionTokens: { type: Number, default: 0 },
       totalTokens: { type: Number, default: 0 },
-    },
-    shareToken: {
-      type: String,
-      sparse: true,
-      unique: true,
-      index: true,
-    },
-    shareEnabled: {
-      type: Boolean,
-      default: false,
-    },
-    mentorNotes: {
-      type: [MentorNoteSchema],
-      default: [],
     },
     result: {
       type: Schema.Types.Mixed,

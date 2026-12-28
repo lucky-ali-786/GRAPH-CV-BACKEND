@@ -3,7 +3,7 @@ import { callAdaptionChat, parseModelJson, MODELS } from "../utils/adaptionClien
 import { runTrackedNode } from "../utils/usageMetrics.js";
 
 const ROASTER_NODES = [
-  { node: "Engineering_Critique", label: "Running Direct Critique" },
+  { node: "Resume_Roaster", label: "Roasting Resume" },
 ];
 
 const RoasterState = Annotation.Root({
@@ -14,29 +14,31 @@ const RoasterState = Annotation.Root({
     default: () => [],
   }),
   onProgress: Annotation({ reducer: (x, y) => y ?? x, default: () => null }),
-  final_roast: Annotation({ reducer: (x, y) => y ?? x, default: () => "" }),
+  final_result: Annotation({ reducer: (x, y) => y ?? x, default: () => null }),
 });
 
-async function Engineering_Critique(state) {
-  const prompt = `Act as a blunt Principal Engineer reviewing the attached resume image.
-Deliver a crisp, sharp, direct engineering critique focused strictly on weak impact statements, missing evidence, formatting issues, and technical red flags. No greetings, no fluff, no meme jokes.
-
+async function Resume_Roaster(state) {
+  const prompt = `You are a witty, brutally honest Resume Roaster AI reviewing the attached resume image.
+Make it genuinely funny and anchored to exact lines visible on the resume, while making every quick_fix actually useful.
+No greetings, no acknowledgements.
 Return ONLY raw valid JSON with no markdown code fences:
 {
-  "roast": "Direct, sharp engineering critique paragraph summarizing the biggest flaws",
-  "critique_cards": [
+  "roast": "Punchy witty full roast monologue",
+  "headline_burn": "One-line zinger headline",
+  "section_burns": [
     {
-      "section": "Section name from resume",
-      "issue": "Specific weak line or flaw visible on the image",
-      "fix": "Concrete 1-line engineering fix"
+      "section": "Section name",
+      "quote": "Exact weak line spotted on resume",
+      "burn": "Funny razor-sharp critique",
+      "quick_fix": "Practical 1-line fix"
     }
   ]
 }`;
 
   const outcome = await runTrackedNode(
     state,
-    "Engineering_Critique",
-    "Running Direct Critique",
+    "Resume_Roaster",
+    "Roasting Resume",
     () =>
       callAdaptionChat({
         model: MODELS.fastVision,
@@ -44,7 +46,7 @@ Return ONLY raw valid JSON with no markdown code fences:
         imageDataUrl: state.resume_image,
         reasoningEffort: "none",
         maxCompletionTokens: 4096,
-        temperature: 0.3,
+        temperature: 0.75,
       })
   );
 
@@ -53,34 +55,36 @@ Return ONLY raw valid JSON with no markdown code fences:
     parsed && typeof parsed === "object"
       ? {
           roast: String(parsed.roast || outcome.text).trim(),
-          critique_cards: Array.isArray(parsed.critique_cards)
-            ? parsed.critique_cards.map((card) => ({
-                section: String(card?.section || "General"),
-                issue: String(card?.issue || ""),
-                fix: String(card?.fix || ""),
+          headline_burn: String(parsed.headline_burn || "").trim(),
+          section_burns: Array.isArray(parsed.section_burns)
+            ? parsed.section_burns.map((item) => ({
+                section: String(item?.section || "General"),
+                quote: String(item?.quote || ""),
+                burn: String(item?.burn || ""),
+                quick_fix: String(item?.quick_fix || ""),
               }))
             : [],
         }
       : {
           roast: outcome.text,
-          critique_cards: [],
+          headline_burn: "",
+          section_burns: [],
         };
 
   return {
-    final_roast: JSON.stringify(structured),
+    final_result: structured,
     usageLogs: [outcome.usageLog],
   };
 }
 
 const roasterApp = new StateGraph(RoasterState)
-  .addNode("Engineering_Critique", Engineering_Critique)
-  .addEdge(START, "Engineering_Critique")
-  .addEdge("Engineering_Critique", END)
+  .addNode("Resume_Roaster", Resume_Roaster)
+  .addEdge(START, "Resume_Roaster")
+  .addEdge("Resume_Roaster", END)
   .compile();
 
 export {
   ROASTER_NODES,
   RoasterState,
-  Engineering_Critique,
   roasterApp,
 };

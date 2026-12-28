@@ -6,23 +6,19 @@ import { Worker } from "bullmq";
 import connectDB from "../db/db.js";
 import { connection, isRedisConfigured } from "../db/redis.js";
 import { Job } from "../models/jobs.models.js";
-import { User } from "../models/users.model.js";
-import {
-  fetchCloudinaryImageAsDataUrl,
-  parseModelJson,
-} from "../utils/adaptionClient.js";
-import { resolveOrCreateBlueprint } from "../utils/blueprintService.js";
+import { Resume } from "../models/resumes.model.js";
+import { User, mergeUserSkills } from "../models/users.model.js";
+import { fetchCloudinaryImageAsDataUrl } from "../utils/adaptionClient.js";
 import {
   emitJobProgress,
   closeProgressPublisher,
 } from "../utils/progressEmitter.js";
 import { aggregateMetrics } from "../utils/usageMetrics.js";
-import { evaluatorApp } from "../langgraph/evaluator.graph.js";
-import { enhancerApp } from "../langgraph/enhancer.graph.js";
-import { roasterApp } from "../langgraph/roaster.graph.js";
-import { proofAuditApp } from "../langgraph/proofAudit.graph.js";
-import { interviewApp } from "../langgraph/interview.graph.js";
-import { comparatorApp } from "../langgraph/comparator.graph.js";
+import { skillExtractorApp } from "../langgraph/skillExtractor.js";
+import { latexConverterApp } from "../langgraph/latexConverter.js";
+import { evaluatorApp } from "../langgraph/main.js";
+import { normalEnhancerApp, jdEnhancerApp } from "../langgraph/enhancer.js";
+import { roasterApp } from "../langgraph/roaster.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,9 +37,15 @@ const resolveJobIds = (bullJob) => ({
   jobId: String(bullJob?.data?.jobId || bullJob?.id),
 });
 
-const markJobActive = async (bullJob, fields) => {
+const createProgressCallback = (bullJob) => {
+  const { dbJobId, jobId } = resolveJobIds(bullJob);
+  return (payload) => emitJobProgress(dbJobId, jobId, payload);
+};
+
+const markJobActive = async (bullJob, fields = {}) => {
   const filter = findJobFilter(bullJob);
   const { dbJobId, jobId } = resolveJobIds(bullJob);
+
   await Job.findOneAndUpdate(
     filter,
     {
@@ -53,8 +55,9 @@ const markJobActive = async (bullJob, fields) => {
         retryCount: bullJob?.attemptsMade || 0,
       },
     },
-    { upsert: Boolean(fields.user), new: true }
+    { new: true }
   );
+
   await emitJobProgress(dbJobId, jobId, {
     event: "job_started",
     overallStatus: "ACTIVE",
@@ -103,7 +106,7 @@ const refundCreditsOnFinalFailure = async (bullJob) => {
   );
 
   if (!jobDoc) return;
-  const creditCost = Number(jobDoc.inputMeta?.creditCost ?? 1) || 0;
+  const creditCost = Number(jobDoc.inputMeta?.creditCost ?? 0) || 0;
   if (creditCost <= 0 || !jobDoc.user) return;
 
   await User.findOneAndUpdate(
@@ -112,16 +115,38 @@ const refundCreditsOnFinalFailure = async (bullJob) => {
   );
 };
 
+const markResumeStatusOnFailure = async (bullJob, errorMessage) => {
+  const resumeId = bullJob?.data?.resumeId;
+  if (!resumeId) return;
+
+  if (bullJob.name === "resume-skill-extract") {
+    await Resume.findByIdAndUpdate(resumeId, {
+      $set: {
+        extractionStatus: "FAILED",
+        extractionError: errorMessage,
+      },
+    });
+  } else if (bullJob.name === "latex-convert") {
+    await Resume.findByIdAndUpdate(resumeId, {
+      $set: {
+        latexStatus: "FAILED",
+        latexError: errorMessage,
+      },
+    });
+  }
+};
+
 const handleJobFailure = async (bullJob, err) => {
   const { dbJobId, jobId } = resolveJobIds(bullJob);
   const filter = findJobFilter(bullJob);
   const maxAttempts = bullJob?.opts?.attempts || 1;
   const attemptsMade = bullJob?.attemptsMade || 1;
   const isFinalFailure = attemptsMade >= maxAttempts;
+  const errorMessage = err?.message || "Job execution failed";
 
   console.error(
     `Job ${jobId} (${bullJob?.name}) attempt ${attemptsMade}/${maxAttempts} failed:`,
-    err?.message
+    errorMessage
   );
 
   if (!isFinalFailure) {
@@ -139,7 +164,7 @@ const handleJobFailure = async (bullJob, err) => {
   }
 
   try {
-    const failureResult = { error: err?.message || "Job execution failed" };
+    const failureResult = { error: errorMessage };
     await Job.findOneAndUpdate(filter, {
       $set: {
         status: "FAILED",
@@ -147,6 +172,7 @@ const handleJobFailure = async (bullJob, err) => {
         result: failureResult,
       },
     });
+    await markResumeStatusOnFailure(bullJob, errorMessage);
     await refundCreditsOnFinalFailure(bullJob);
     await emitJobProgress(dbJobId, jobId, {
       event: "job_failed",
@@ -158,333 +184,312 @@ const handleJobFailure = async (bullJob, err) => {
   }
 };
 
-const createProgressCallback = (bullJob) => {
-  const { dbJobId, jobId } = resolveJobIds(bullJob);
-  return (payload) => emitJobProgress(dbJobId, jobId, payload);
-};
-
-async function handleRoast(bullJob) {
+async function handleResumeSkillExtract(bullJob) {
   const startedAt = Date.now();
-  const { userId, imageUrl } = bullJob.data;
+  const { userId, resumeId, resumeImageUrl } = bullJob.data;
   const { jobId } = resolveJobIds(bullJob);
-  if (!imageUrl) {
-    throw new Error("Missing resume image URL");
+
+  if (!resumeId || !resumeImageUrl) {
+    throw new Error("resumeId and resumeImageUrl are required for skill extraction");
   }
 
   await markJobActive(bullJob, {
-    user: userId,
-    resumeLinkUsed: imageUrl,
-    type: "roast",
+    type: "resume-skill-extract",
+    resume: resumeId,
+    resumeLinkUsed: resumeImageUrl,
   });
 
-  const resumeDataUrl = await fetchCloudinaryImageAsDataUrl(imageUrl);
-  const finalState = await roasterApp.invoke({
+  await Resume.findByIdAndUpdate(resumeId, {
+    $set: {
+      extractionStatus: "PROCESSING",
+      extractionError: "",
+    },
+  });
+
+  const resumeDataUrl = await fetchCloudinaryImageAsDataUrl(resumeImageUrl);
+
+  const finalState = await skillExtractorApp.invoke({
     id: jobId,
     resume_image: resumeDataUrl,
     usageLogs: [],
     onProgress: createProgressCallback(bullJob),
-    final_roast: "",
+    extracted: null,
   });
 
-  const parsed = parseModelJson(finalState.final_roast);
-  if (!parsed) {
-    throw new Error("Failed to parse critique result JSON");
+  const extracted = finalState.extracted;
+  if (!extracted) {
+    throw new Error("Skill extraction produced no output");
   }
 
-  return finalizeJob(bullJob, parsed, finalState.usageLogs || [], startedAt);
+  await Resume.findByIdAndUpdate(resumeId, {
+    $set: {
+      extractedText: extracted.extracted_text || "",
+      extractedSections: extracted.sections || {},
+      extractedSkills: extracted.skills || [],
+      extractionStatus: "READY",
+      extractionError: "",
+    },
+  });
+
+  const updatedProfileSkills = await mergeUserSkills(
+    userId,
+    extracted.skills || [],
+    resumeId,
+    "ai-extracted"
+  );
+
+  const result = {
+    resumeId: String(resumeId),
+    extractionStatus: "READY",
+    extractedSkillsCount: (extracted.skills || []).length,
+    extractedSkills: extracted.skills || [],
+    profileSkillsCount: updatedProfileSkills.length,
+  };
+
+  return finalizeJob(bullJob, result, finalState.usageLogs || [], startedAt);
 }
 
-async function handleResumeEvaluation(bullJob) {
+async function handleLatexConvert(bullJob) {
   const startedAt = Date.now();
-  const { userId, resumeImageUrl, imageHash, trackName, jdImageUrl, jdText } = bullJob.data;
+  const { resumeId, resumeImageUrl } = bullJob.data;
   const { jobId } = resolveJobIds(bullJob);
 
-  if (!resumeImageUrl || (!jdImageUrl && !jdText)) {
-    throw new Error("Resume image and either Job Description image or text are required");
+  if (!resumeId || !resumeImageUrl) {
+    throw new Error("resumeId and resumeImageUrl are required for LaTeX conversion");
   }
 
   await markJobActive(bullJob, {
-    user: userId,
+    type: "latex-convert",
+    resume: resumeId,
     resumeLinkUsed: resumeImageUrl,
-    jd: jdImageUrl || "",
-    jdText: jdText || "",
-    type: "resume-evaluation",
   });
 
-  const [bpResult, jdDataUrl] = await Promise.all([
-    resolveOrCreateBlueprint({
-      userId,
-      imageUrl: resumeImageUrl,
-      imageHash: imageHash || "",
-      trackName: trackName || "Default Resume",
-    }),
-    jdImageUrl ? fetchCloudinaryImageAsDataUrl(jdImageUrl) : Promise.resolve(null),
-  ]);
+  const resumeDoc = await Resume.findByIdAndUpdate(
+    resumeId,
+    {
+      $set: {
+        latexStatus: "GENERATING",
+        latexError: "",
+      },
+    },
+    { new: true }
+  );
 
-  const resumeDataUrl =
-    bpResult.imageDataUrl || (await fetchCloudinaryImageAsDataUrl(resumeImageUrl));
+  if (!resumeDoc) {
+    throw new Error("Resume not found for LaTeX conversion");
+  }
+
+  const resumeDataUrl = await fetchCloudinaryImageAsDataUrl(resumeImageUrl);
+
+  const finalState = await latexConverterApp.invoke({
+    id: jobId,
+    resume_image: resumeDataUrl,
+    extracted_text: resumeDoc.extractedText || "",
+    raw_latex: "",
+    latex_code: "",
+    validation: null,
+    usageLogs: [],
+    onProgress: createProgressCallback(bullJob),
+  });
+
+  const latexCode = finalState.latex_code || "";
+  if (!latexCode) {
+    throw new Error("LaTeX conversion returned empty output");
+  }
+
+  const updatedAt = new Date();
+  await Resume.findByIdAndUpdate(resumeId, {
+    $set: {
+      latexCode,
+      latexStatus: "READY",
+      latexError: "",
+      latexUpdatedAt: updatedAt,
+    },
+  });
+
+  const result = {
+    resumeId: String(resumeId),
+    latexStatus: "READY",
+    latexCode,
+    validation: finalState.validation || { valid: true, warnings: [] },
+    latexUpdatedAt: updatedAt.toISOString(),
+  };
+
+  return finalizeJob(bullJob, result, finalState.usageLogs || [], startedAt);
+}
+
+async function handleAtsEvaluation(bullJob) {
+  const startedAt = Date.now();
+  const { resumeId, resumeImageUrl, jdImageUrl } = bullJob.data;
+  const { jobId } = resolveJobIds(bullJob);
+
+  if (!resumeImageUrl || !jdImageUrl) {
+    throw new Error("Both resume image and JD image are required for ATS evaluation");
+  }
+
+  await markJobActive(bullJob, {
+    type: "ats-evaluation",
+    resume: resumeId || null,
+    resumeLinkUsed: resumeImageUrl,
+    jdImageUrl,
+  });
+
+  const resumeDoc = resumeId ? await Resume.findById(resumeId).lean() : null;
+  const hasCachedOcr =
+    resumeDoc?.extractionStatus === "READY" &&
+    typeof resumeDoc?.extractedText === "string" &&
+    resumeDoc.extractedText.trim().length > 20;
+
+  const [resumeDataUrl, jdDataUrl] = await Promise.all([
+    hasCachedOcr ? Promise.resolve(null) : fetchCloudinaryImageAsDataUrl(resumeImageUrl),
+    fetchCloudinaryImageAsDataUrl(jdImageUrl),
+  ]);
 
   const finalState = await evaluatorApp.invoke({
     id: jobId,
     resume_image: resumeDataUrl,
     jd_image: jdDataUrl,
-    jd_text: jdText || "",
-    blueprint: bpResult.blueprint,
-    jd_analysis: "",
-    keyword_overlap: null,
-    reports: [],
-    usageLogs: bpResult.usageLog ? [bpResult.usageLog] : [],
+    resume_text: hasCachedOcr ? resumeDoc.extractedText : "",
+    resume_sections: hasCachedOcr ? resumeDoc.extractedSections || {} : {},
+    jd_requirements: null,
+    regex_result: null,
+    usageLogs: [],
     onProgress: createProgressCallback(bullJob),
-    final_verdict: "",
+    final_verdict: null,
   });
 
-  const verdictJSON = parseModelJson(finalState.final_verdict);
-  if (!verdictJSON) {
-    throw new Error("Failed to parse final evaluation verdict JSON");
+  const result = finalState.final_verdict;
+  if (!result) {
+    throw new Error("ATS evaluation produced no verdict");
   }
 
-  return finalizeJob(bullJob, verdictJSON, finalState.usageLogs || [], startedAt, {
-    blueprintId: bpResult.blueprint?._id || null,
+  return finalizeJob(bullJob, result, finalState.usageLogs || [], startedAt, {
+    jdExtractedText: finalState.jd_requirements?.raw_jd_text || null,
   });
 }
 
-async function handleResumeEnhancement(bullJob) {
+async function handleAtsEnhancement(bullJob) {
   const startedAt = Date.now();
-  const { userId, resumeImageUrl, imageHash, trackName, jdText, targetRole } = bullJob.data;
+  const { userId, resumeId, resumeImageUrl, jdImageUrl, mode } = bullJob.data;
   const { jobId } = resolveJobIds(bullJob);
+  const resolvedMode = mode === "jd-tailored" ? "jd-tailored" : "normal";
 
   if (!resumeImageUrl) {
-    throw new Error("Missing resume image URL");
+    throw new Error("Resume image URL is required for enhancement");
+  }
+  if (resolvedMode === "jd-tailored" && !jdImageUrl) {
+    throw new Error("JD image URL is required for jd-tailored enhancement");
   }
 
   await markJobActive(bullJob, {
-    user: userId,
+    type: "ats-enhancement",
+    mode: resolvedMode,
+    resume: resumeId || null,
     resumeLinkUsed: resumeImageUrl,
-    jdText: jdText || "",
-    type: "resume-enhancement",
+    jdImageUrl: jdImageUrl || null,
   });
 
-  const bpResult = await resolveOrCreateBlueprint({
-    userId,
-    imageUrl: resumeImageUrl,
-    imageHash: imageHash || "",
-    trackName: trackName || "Default Resume",
-  });
+  if (resolvedMode === "normal") {
+    const resumeDataUrl = await fetchCloudinaryImageAsDataUrl(resumeImageUrl);
+    const finalState = await normalEnhancerApp.invoke({
+      id: jobId,
+      resume_image: resumeDataUrl,
+      enhancements: [],
+      usageLogs: [],
+      onProgress: createProgressCallback(bullJob),
+      final_result: null,
+    });
 
-  const resumeDataUrl =
-    bpResult.imageDataUrl || (await fetchCloudinaryImageAsDataUrl(resumeImageUrl));
+    if (!finalState.final_result) {
+      throw new Error("Normal enhancer produced no output");
+    }
 
-  const finalState = await enhancerApp.invoke({
+    return finalizeJob(bullJob, finalState.final_result, finalState.usageLogs || [], startedAt);
+  }
+
+  const [resumeDoc, userDoc] = await Promise.all([
+    resumeId ? Resume.findById(resumeId).lean() : Promise.resolve(null),
+    userId ? User.findById(userId).select("skills").lean() : Promise.resolve(null),
+  ]);
+
+  const hasCachedOcr =
+    resumeDoc?.extractionStatus === "READY" &&
+    typeof resumeDoc?.extractedText === "string" &&
+    resumeDoc.extractedText.trim().length > 20;
+
+  const [resumeDataUrl, jdDataUrl] = await Promise.all([
+    fetchCloudinaryImageAsDataUrl(resumeImageUrl),
+    fetchCloudinaryImageAsDataUrl(jdImageUrl),
+  ]);
+
+  const finalState = await jdEnhancerApp.invoke({
     id: jobId,
     resume_image: resumeDataUrl,
-    blueprint: bpResult.blueprint,
-    jd_text: jdText || "",
-    target_role: targetRole || "",
-    enhancements: [],
-    gap_report: "",
-    usageLogs: bpResult.usageLog ? [bpResult.usageLog] : [],
+    jd_image: jdDataUrl,
+    resume_text: hasCachedOcr ? resumeDoc.extractedText : "",
+    resume_sections: hasCachedOcr ? resumeDoc.extractedSections || {} : {},
+    user_skills: userDoc?.skills || [],
+    jd_requirements: null,
+    regex_result: null,
+    gap_cross_ref: [],
+    strategy_text: "",
+    usageLogs: [],
     onProgress: createProgressCallback(bullJob),
-    final_summary: "",
+    final_result: null,
   });
 
-  const upgradesJSON = parseModelJson(finalState.final_summary);
-  if (!upgradesJSON) {
-    throw new Error("Failed to parse final enhancement summary JSON");
+  if (!finalState.final_result) {
+    throw new Error("JD-tailored enhancer produced no output");
   }
 
-  return finalizeJob(bullJob, upgradesJSON, finalState.usageLogs || [], startedAt, {
-    blueprintId: bpResult.blueprint?._id || null,
+  return finalizeJob(bullJob, finalState.final_result, finalState.usageLogs || [], startedAt, {
+    jdExtractedText: finalState.jd_requirements?.raw_jd_text || null,
   });
 }
 
-async function handleProofAudit(bullJob) {
+async function handleRoast(bullJob) {
   const startedAt = Date.now();
-  const { userId, resumeImageUrl, imageHash, trackName } = bullJob.data;
+  const { resumeId, resumeImageUrl } = bullJob.data;
   const { jobId } = resolveJobIds(bullJob);
 
   if (!resumeImageUrl) {
-    throw new Error("Missing resume image URL");
+    throw new Error("Resume image URL is required for roasting");
   }
 
   await markJobActive(bullJob, {
-    user: userId,
+    type: "roast",
+    resume: resumeId || null,
     resumeLinkUsed: resumeImageUrl,
-    type: "proof-audit",
   });
 
-  const bpResult = await resolveOrCreateBlueprint({
-    userId,
-    imageUrl: resumeImageUrl,
-    imageHash: imageHash || "",
-    trackName: trackName || "Default Resume",
-  });
-
-  const finalState = await proofAuditApp.invoke({
+  const resumeDataUrl = await fetchCloudinaryImageAsDataUrl(resumeImageUrl);
+  const finalState = await roasterApp.invoke({
     id: jobId,
-    blueprint: bpResult.blueprint,
-    link_checks: [],
-    github_audits: [],
-    usageLogs: bpResult.usageLog ? [bpResult.usageLog] : [],
+    resume_image: resumeDataUrl,
+    usageLogs: [],
     onProgress: createProgressCallback(bullJob),
-    final_audit: "",
+    final_result: null,
   });
 
-  const auditJSON = parseModelJson(finalState.final_audit);
-  if (!auditJSON) {
-    throw new Error("Failed to parse proof audit JSON");
+  if (!finalState.final_result) {
+    throw new Error("Roaster produced no output");
   }
 
-  return finalizeJob(bullJob, auditJSON, finalState.usageLogs || [], startedAt, {
-    blueprintId: bpResult.blueprint?._id || null,
-  });
-}
-
-async function handleInterviewBrief(bullJob) {
-  const startedAt = Date.now();
-  const {
-    userId,
-    resumeImageUrl,
-    imageHash,
-    trackName,
-    jdImageUrl,
-    jdText,
-    targetRole,
-  } = bullJob.data;
-  const { jobId } = resolveJobIds(bullJob);
-
-  if (!resumeImageUrl) {
-    throw new Error("Missing resume image URL");
-  }
-
-  await markJobActive(bullJob, {
-    user: userId,
-    resumeLinkUsed: resumeImageUrl,
-    jd: jdImageUrl || "",
-    jdText: jdText || "",
-    type: "interview-brief",
-  });
-
-  const bpResult = await resolveOrCreateBlueprint({
-    userId,
-    imageUrl: resumeImageUrl,
-    imageHash: imageHash || "",
-    trackName: trackName || "Default Resume",
-  });
-
-  const finalState = await interviewApp.invoke({
-    id: jobId,
-    blueprint: bpResult.blueprint,
-    jd_text: jdText || "",
-    target_role: targetRole || "",
-    brief_json: null,
-    usageLogs: bpResult.usageLog ? [bpResult.usageLog] : [],
-    onProgress: createProgressCallback(bullJob),
-    final_interview: "",
-  });
-
-  const interviewJSON = parseModelJson(finalState.final_interview);
-  if (!interviewJSON) {
-    throw new Error("Failed to parse interview brief JSON");
-  }
-
-  return finalizeJob(bullJob, interviewJSON, finalState.usageLogs || [], startedAt, {
-    blueprintId: bpResult.blueprint?._id || null,
-  });
-}
-
-async function handleVersionCompare(bullJob) {
-  const startedAt = Date.now();
-  const {
-    userId,
-    resumeImageUrlA,
-    resumeImageUrlB,
-    imageHashA,
-    imageHashB,
-    trackName,
-    jdText,
-    targetRole,
-  } = bullJob.data;
-  const { jobId } = resolveJobIds(bullJob);
-
-  if (!resumeImageUrlA || !resumeImageUrlB) {
-    throw new Error("Both Version A and Version B resume image URLs are required");
-  }
-
-  await markJobActive(bullJob, {
-    user: userId,
-    resumeLinkUsed: resumeImageUrlA,
-    secondaryResumeLink: resumeImageUrlB,
-    jdText: jdText || "",
-    type: "version-compare",
-  });
-
-  const [bpA, bpB] = await Promise.all([
-    resolveOrCreateBlueprint({
-      userId,
-      imageUrl: resumeImageUrlA,
-      imageHash: imageHashA || "",
-      trackName: trackName || "Default Resume",
-    }),
-    resolveOrCreateBlueprint({
-      userId,
-      imageUrl: resumeImageUrlB,
-      imageHash: imageHashB || "",
-      trackName: trackName || "Default Resume",
-    }),
-  ]);
-
-  const [imageA, imageB] = await Promise.all([
-    bpA.imageDataUrl ? Promise.resolve(bpA.imageDataUrl) : fetchCloudinaryImageAsDataUrl(resumeImageUrlA),
-    bpB.imageDataUrl ? Promise.resolve(bpB.imageDataUrl) : fetchCloudinaryImageAsDataUrl(resumeImageUrlB),
-  ]);
-
-  const initialUsage = [];
-  if (bpA.usageLog) initialUsage.push(bpA.usageLog);
-  if (bpB.usageLog) initialUsage.push(bpB.usageLog);
-
-  const finalState = await comparatorApp.invoke({
-    id: jobId,
-    resume_image_a: imageA,
-    resume_image_b: imageB,
-    blueprint_a: bpA.blueprint,
-    blueprint_b: bpB.blueprint,
-    deterministic_deltas: null,
-    jd_text: jdText || "",
-    target_role: targetRole || "",
-    analysis: "",
-    usageLogs: initialUsage,
-    onProgress: createProgressCallback(bullJob),
-    final_comparison: "",
-  });
-
-  const comparisonJSON = parseModelJson(finalState.final_comparison);
-  if (!comparisonJSON) {
-    throw new Error("Failed to parse version comparison JSON");
-  }
-
-  return finalizeJob(bullJob, comparisonJSON, finalState.usageLogs || [], startedAt, {
-    blueprintId: bpA.blueprint?._id || null,
-    secondaryBlueprintId: bpB.blueprint?._id || null,
-  });
+  return finalizeJob(bullJob, finalState.final_result, finalState.usageLogs || [], startedAt);
 }
 
 async function processJobInline(job) {
   switch (job.name) {
-    case "resume-roaster":
+    case "resume-skill-extract":
+      return handleResumeSkillExtract(job);
+    case "latex-convert":
+      return handleLatexConvert(job);
+    case "ats-evaluation":
+      return handleAtsEvaluation(job);
+    case "ats-enhancement":
+      return handleAtsEnhancement(job);
+    case "roast":
       return handleRoast(job);
-    case "evaluate-resume":
-      return handleResumeEvaluation(job);
-    case "enhance-resume":
-      return handleResumeEnhancement(job);
-    case "proof-audit":
-    case "audit-claims":
-      return handleProofAudit(job);
-    case "interview-brief":
-    case "interview-prep":
-      return handleInterviewBrief(job);
-    case "version-compare":
-    case "compare-resumes":
-      return handleVersionCompare(job);
     default:
       throw new Error(`Unknown job name: ${job.name}`);
   }
@@ -503,7 +508,7 @@ const startWorkerService = async () => {
 
   if (worker) {
     worker.on("completed", (bullJob) => {
-      console.log(`Job ${bullJob.id} (${bullJob.name}) completed execution.`);
+      console.log(`Job ${bullJob.id} (${bullJob.name}) completed.`);
     });
     worker.on("failed", async (bullJob, err) => {
       await handleJobFailure(bullJob, err);
@@ -560,23 +565,21 @@ if (isDirectRun) {
 }
 
 export {
+  handleResumeSkillExtract,
+  handleLatexConvert,
+  handleAtsEvaluation,
+  handleAtsEnhancement,
   handleRoast,
-  handleResumeEvaluation,
-  handleResumeEnhancement,
-  handleProofAudit,
-  handleInterviewBrief,
-  handleVersionCompare,
   handleJobFailure,
   processJobInline,
 };
 
 export default {
+  handleResumeSkillExtract,
+  handleLatexConvert,
+  handleAtsEvaluation,
+  handleAtsEnhancement,
   handleRoast,
-  handleResumeEvaluation,
-  handleResumeEnhancement,
-  handleProofAudit,
-  handleInterviewBrief,
-  handleVersionCompare,
   handleJobFailure,
   processJobInline,
 };

@@ -1,782 +1,360 @@
 import crypto from "crypto";
-import fs from "fs";
-import { uploadFileOnCloudinary } from "../utils/cloudinary.js";
+import mongoose from "mongoose";
 import { User } from "../models/users.model.js";
+import { Resume } from "../models/resumes.model.js";
 import { Job } from "../models/jobs.models.js";
 import { mainqueue } from "../bullmq/producer.js";
 import { createRedisClient } from "../db/redis.js";
+import { uploadFileOnCloudinary, safeUnlink } from "../utils/cloudinary.js";
 import { getJobChannel } from "../utils/progressEmitter.js";
-import { isAllowedCloudinaryUrl } from "../utils/adaptionClient.js";
-import { computeFileSha256 } from "../utils/blueprintService.js";
 import { buildInitialNodeProgress } from "../utils/usageMetrics.js";
+import { ATS_EVALUATOR_NODES } from "../langgraph/main.js";
+import {
+  NORMAL_ENHANCER_NODES,
+  JD_ENHANCER_NODES,
+} from "../langgraph/enhancer.js";
+import { ROASTER_NODES } from "../langgraph/roaster.js";
 import { asynchandler } from "../utils/asynchandler.js";
 import { ApiError } from "../utils/apierror.js";
 import { Apiresponse } from "../utils/Apiresponse.js";
-import { EVALUATOR_NODES } from "../langgraph/evaluator.graph.js";
-import { ENHANCER_NODES } from "../langgraph/enhancer.graph.js";
-import { ROASTER_NODES } from "../langgraph/roaster.graph.js";
-import { PROOF_AUDIT_NODES } from "../langgraph/proofAudit.graph.js";
-import { INTERVIEW_NODES } from "../langgraph/interview.graph.js";
-import { COMPARATOR_NODES } from "../langgraph/comparator.graph.js";
 
-const JOB_TYPES = new Set([
-  "roast",
-  "resume-evaluation",
-  "resume-enhancement",
-  "proof-audit",
-  "interview-brief",
-  "version-compare",
-  "claim-audit",
-  "interview-prep",
-  "resume-compare",
-]);
+const TOOL_CREDIT_COST = 1;
+const USER_TOOL_TYPES = ["ats-evaluation", "ats-enhancement", "roast"];
 
-const JOB_STATUSES = new Set(["WAITING", "ACTIVE", "COMPLETED", "FAILED"]);
-const MAX_JD_TEXT_LENGTH = 8000;
-const MAX_TARGET_ROLE_LENGTH = 160;
-const MAX_TRACK_NAME_LENGTH = 120;
-const MAX_MENTOR_NOTES_PER_JOB = 50;
-const HEARTBEAT_INTERVAL_MS = 20000;
-
-const safeUnlink = (filePath) => {
-  if (!filePath) return;
-  try {
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
+const cleanupRequestFiles = (req) => {
+  if (req.file?.path) safeUnlink(req.file.path);
+  if (req.files && typeof req.files === "object") {
+    for (const fileList of Object.values(req.files)) {
+      if (Array.isArray(fileList)) {
+        for (const f of fileList) {
+          if (f?.path) safeUnlink(f.path);
+        }
+      }
     }
-  } catch {
-    return;
   }
 };
 
-const sanitizeTextField = (value, maxLength) => {
-  if (typeof value !== "string") return "";
-  return value.trim().slice(0, maxLength);
-};
+const reserveUserCredits = async (userId, cost) => {
+  if (!cost || cost <= 0) return User.findById(userId);
+  const existing = await User.findById(userId).select("isPro credits");
+  if (!existing) return null;
+  if (existing.isPro) return existing;
 
-const userOwnsResumeUrl = (user, url) => {
-  if (!url || typeof url !== "string") return false;
-  if (!isAllowedCloudinaryUrl(url)) return false;
-  const allLinks = (user.resume || []).flatMap((item) => item.links || []);
-  return allLinks.includes(url);
-};
-
-const reserveUserCredits = async (userId, cost = 1) => {
-  const existingUser = await User.findById(userId);
-  if (!existingUser) {
-    throw new ApiError(404, "User not found");
-  }
-  if (existingUser.isPro) {
-    return existingUser;
-  }
-  const updated = await User.findOneAndUpdate(
+  return User.findOneAndUpdate(
     { _id: userId, credits: { $gte: cost } },
     { $inc: { credits: -cost } },
     { new: true }
   );
-  if (!updated) {
-    throw new ApiError(403, "You have run out of free credits. Please upgrade to Pro.");
-  }
-  return updated;
 };
 
-const refundReservedCredits = async (userId, isPro, cost = 1) => {
-  if (isPro || cost <= 0) return;
-  try {
-    await User.findOneAndUpdate(
-      { _id: userId, isPro: { $ne: true } },
-      { $inc: { credits: cost } }
-    );
-  } catch {
-    return;
-  }
+const refundUserCredits = async (userId, cost) => {
+  if (!userId || !cost || cost <= 0) return;
+  await User.findOneAndUpdate(
+    { _id: userId, isPro: { $ne: true } },
+    { $inc: { credits: cost } }
+  );
 };
 
-const uploadAndRecordResume = async (userId, file) => {
-  let imageHash = "";
-  let result = null;
-  try {
-    imageHash = computeFileSha256(file.path);
-    result = await uploadFileOnCloudinary(file.path);
-  } finally {
-    safeUnlink(file.path);
+const generateAutoResumeName = async (userId) => {
+  const count = await Resume.countDocuments({ user: userId });
+  let idx = count + 1;
+  for (let i = 0; i < 20; i += 1) {
+    const candidate = `resume-${idx}`;
+    const exists = await Resume.exists({ user: userId, name: candidate });
+    if (!exists) return candidate;
+    idx += 1;
   }
-  if (!result?.secure_url) {
-    throw new ApiError(500, "Failed to upload image to Cloudinary");
+  return `resume-${crypto.randomBytes(2).toString("hex")}`;
+};
+
+const resolveResumeSource = async (req, resumeFile) => {
+  const { resumeId } = req.body || {};
+
+  if (resumeId) {
+    if (!mongoose.isValidObjectId(resumeId)) {
+      throw new ApiError(400, "Invalid resumeId");
+    }
+    const resume = await Resume.findOne({ _id: resumeId, user: req.user._id });
+    if (!resume) {
+      throw new ApiError(404, "Selected resume not found");
+    }
+    if (resumeFile?.path) {
+      safeUnlink(resumeFile.path);
+    }
+    return resume;
   }
-  await User.findByIdAndUpdate(userId, {
-    $push: {
-      resume: {
-        links: [result.secure_url],
-        label: sanitizeTextField(file.originalname, 120),
-        uploadedAt: new Date(),
-      },
-    },
+
+  if (!resumeFile?.path) {
+    throw new ApiError(400, "Provide either resumeId or a resume image upload");
+  }
+
+  const uploaded = await uploadFileOnCloudinary(resumeFile.path);
+  if (!uploaded?.secure_url) {
+    throw new ApiError(500, "Failed to upload resume image to cloud storage");
+  }
+
+  const requestedName =
+    typeof req.body?.resumeName === "string" ? req.body.resumeName.trim() : "";
+  const finalName = requestedName
+    ? requestedName.slice(0, 120)
+    : await generateAutoResumeName(req.user._id);
+
+  const count = await Resume.countDocuments({ user: req.user._id });
+  return Resume.create({
+    user: req.user._id,
+    name: finalName,
+    imageUrl: uploaded.secure_url,
+    cloudinaryPublicId: uploaded.public_id || "",
+    extractionStatus: "PENDING",
+    latexStatus: "NOT_GENERATED",
+    isDefault: count === 0,
   });
-  return { url: result.secure_url, imageHash };
 };
 
-const uploadJdImage = async (file) => {
-  let result = null;
-  try {
-    result = await uploadFileOnCloudinary(file.path);
-  } finally {
-    safeUnlink(file.path);
-  }
-  if (!result?.secure_url) {
-    throw new ApiError(500, "Failed to upload job description image to Cloudinary");
-  }
-  return result.secure_url;
-};
-
-const resolveResumeAsset = async ({ userId, user, file, bodyUrl }) => {
-  if (file) {
-    return uploadAndRecordResume(userId, file);
-  }
-  const candidateUrl = sanitizeTextField(bodyUrl, 1000);
-  if (!candidateUrl) {
-    throw new ApiError(400, "Resume image file or verified resumeImageUrl is required");
-  }
-  if (!userOwnsResumeUrl(user, candidateUrl)) {
-    throw new ApiError(403, "Provided resumeImageUrl does not belong to your resume vault");
-  }
-  return { url: candidateUrl, imageHash: "" };
-};
-
-const formatRemainingCredits = (user) => (user.isPro ? "Unlimited" : user.credits);
-
-const createAndEnqueueJob = async ({
+const enqueueToolJob = async ({
   userId,
+  resume,
   type,
-  queueJobName,
-  resumeLinkUsed,
-  secondaryResumeLink = "",
-  jd = "",
-  jdText = "",
-  inputMeta,
-  nodes,
-  queuePayload,
+  mode = null,
+  jdImageUrl = null,
+  targetRole = "",
+  nodes = [],
+  creditCost = TOOL_CREDIT_COST,
+  extraJobData = {},
 }) => {
   const jobUuid = crypto.randomUUID();
   const dbJob = await Job.create({
     user: userId,
     jobId: jobUuid,
-    status: "WAITING",
+    resume: resume?._id || null,
     type,
-    resumeLinkUsed,
-    secondaryResumeLink,
-    jd,
-    jdText,
+    mode,
+    status: "WAITING",
+    resumeLinkUsed: resume.imageUrl,
+    jdImageUrl,
     inputMeta: {
-      targetRole: inputMeta.targetRole || "",
-      trackName: inputMeta.trackName || "Default Resume",
-      creditCost: inputMeta.creditCost ?? 1,
+      resumeName: resume.name || "",
+      targetRole: String(targetRole || "").trim().slice(0, 120),
+      creditCost,
       creditRefunded: false,
     },
     nodeProgress: buildInitialNodeProgress(nodes),
   });
 
-  const job = await mainqueue.add(
-    queueJobName,
-    {
-      ...queuePayload,
-      dbJobId: dbJob._id.toString(),
-      jobId: jobUuid,
-      userId: userId.toString(),
+  try {
+    await mainqueue.add(
       type,
-    },
-    { jobId: jobUuid }
-  );
+      {
+        dbJobId: dbJob._id.toString(),
+        jobId: dbJob.jobId,
+        userId: userId.toString(),
+        resumeId: resume?._id ? resume._id.toString() : null,
+        resumeImageUrl: resume.imageUrl,
+        jdImageUrl,
+        mode,
+        ...extraJobData,
+      },
+      { jobId: dbJob.jobId }
+    );
+  } catch (err) {
+    await Job.findByIdAndUpdate(dbJob._id, {
+      $set: {
+        status: "FAILED",
+        result: { error: err?.message || "Failed to enqueue job" },
+        "inputMeta.creditRefunded": true,
+      },
+    });
+    await refundUserCredits(userId, creditCost);
+    throw err;
+  }
 
-  return { dbJob, job };
+  return dbJob;
 };
 
-export const uploadResumeImages = asynchandler(async (req, res) => {
-  const file = req.file;
-  const userId = req.user._id;
-  const bodyResumeUrl = sanitizeTextField(req.body?.resumeImageUrl, 1000);
-  const trackName = sanitizeTextField(req.body?.trackName, MAX_TRACK_NAME_LENGTH) || "Default Resume";
+const evaluateResume = asynchandler(async (req, res) => {
+  const resumeFile = req.files?.resumeImage?.[0] || req.files?.resume?.[0] || null;
+  const jdFile = req.files?.jdImage?.[0] || null;
 
-  if (!file && !bodyResumeUrl) {
-    throw new ApiError(400, "No image uploaded");
+  if (!jdFile?.path) {
+    cleanupRequestFiles(req);
+    throw new ApiError(400, "Job Description image (jdImage) is required");
   }
 
-  const creditCost = 1;
-  let reservedUser = null;
+  const chargedUser = await reserveUserCredits(req.user._id, TOOL_CREDIT_COST);
+  if (!chargedUser) {
+    cleanupRequestFiles(req);
+    throw new ApiError(402, "Insufficient credits for ATS evaluation");
+  }
+
   try {
-    const owner = await User.findById(userId).select("resume isPro credits");
-    if (!owner) {
-      safeUnlink(file?.path);
-      throw new ApiError(404, "User not found");
-    }
-    if (!file && !userOwnsResumeUrl(owner, bodyResumeUrl)) {
-      throw new ApiError(403, "Provided resumeImageUrl does not belong to your resume vault");
+    const [resume, jdUpload] = await Promise.all([
+      resolveResumeSource(req, resumeFile),
+      uploadFileOnCloudinary(jdFile.path),
+    ]);
+
+    if (!jdUpload?.secure_url) {
+      throw new ApiError(500, "Failed to upload JD image to cloud storage");
     }
 
-    reservedUser = await reserveUserCredits(userId, creditCost);
-    const asset = await resolveResumeAsset({
-      userId,
-      user: owner,
-      file,
-      bodyUrl: bodyResumeUrl,
+    const dbJob = await enqueueToolJob({
+      userId: req.user._id,
+      resume,
+      type: "ats-evaluation",
+      jdImageUrl: jdUpload.secure_url,
+      targetRole: req.body?.targetRole || "",
+      nodes: ATS_EVALUATOR_NODES,
+      creditCost: TOOL_CREDIT_COST,
     });
 
-    const { dbJob, job } = await createAndEnqueueJob({
-      userId,
+    return res.status(202).json(
+      new Apiresponse(
+        202,
+        {
+          jobId: dbJob.jobId,
+          type: dbJob.type,
+          resumeId: resume._id,
+          status: dbJob.status,
+          creditsRemaining: chargedUser.credits,
+        },
+        "ATS evaluation queued"
+      )
+    );
+  } catch (err) {
+    cleanupRequestFiles(req);
+    if (!err?.message?.includes("Failed to enqueue")) {
+      await refundUserCredits(req.user._id, TOOL_CREDIT_COST);
+    }
+    throw err;
+  }
+});
+
+const enhanceResume = asynchandler(async (req, res) => {
+  const mode = req.body?.mode === "jd-tailored" ? "jd-tailored" : "normal";
+  const resumeFile = req.files?.resumeImage?.[0] || req.files?.resume?.[0] || null;
+  const jdFile = req.files?.jdImage?.[0] || null;
+
+  if (mode === "jd-tailored" && !jdFile?.path) {
+    cleanupRequestFiles(req);
+    throw new ApiError(400, "jdImage is required when mode is jd-tailored");
+  }
+
+  const chargedUser = await reserveUserCredits(req.user._id, TOOL_CREDIT_COST);
+  if (!chargedUser) {
+    cleanupRequestFiles(req);
+    throw new ApiError(402, "Insufficient credits for resume enhancement");
+  }
+
+  try {
+    const [resume, jdUpload] = await Promise.all([
+      resolveResumeSource(req, resumeFile),
+      jdFile?.path ? uploadFileOnCloudinary(jdFile.path) : Promise.resolve(null),
+    ]);
+
+    if (mode === "jd-tailored" && !jdUpload?.secure_url) {
+      throw new ApiError(500, "Failed to upload JD image to cloud storage");
+    }
+
+    const dbJob = await enqueueToolJob({
+      userId: req.user._id,
+      resume,
+      type: "ats-enhancement",
+      mode,
+      jdImageUrl: jdUpload?.secure_url || null,
+      targetRole: req.body?.targetRole || "",
+      nodes: mode === "jd-tailored" ? JD_ENHANCER_NODES : NORMAL_ENHANCER_NODES,
+      creditCost: TOOL_CREDIT_COST,
+    });
+
+    return res.status(202).json(
+      new Apiresponse(
+        202,
+        {
+          jobId: dbJob.jobId,
+          type: dbJob.type,
+          mode,
+          resumeId: resume._id,
+          status: dbJob.status,
+          creditsRemaining: chargedUser.credits,
+        },
+        "Resume enhancement queued"
+      )
+    );
+  } catch (err) {
+    cleanupRequestFiles(req);
+    if (!err?.message?.includes("Failed to enqueue")) {
+      await refundUserCredits(req.user._id, TOOL_CREDIT_COST);
+    }
+    throw err;
+  }
+});
+
+const roastResume = asynchandler(async (req, res) => {
+  const resumeFile =
+    req.file || req.files?.resume?.[0] || req.files?.resumeImage?.[0] || null;
+
+  const chargedUser = await reserveUserCredits(req.user._id, TOOL_CREDIT_COST);
+  if (!chargedUser) {
+    cleanupRequestFiles(req);
+    throw new ApiError(402, "Insufficient credits for resume roast");
+  }
+
+  try {
+    const resume = await resolveResumeSource(req, resumeFile);
+
+    const dbJob = await enqueueToolJob({
+      userId: req.user._id,
+      resume,
       type: "roast",
-      queueJobName: "resume-roaster",
-      resumeLinkUsed: asset.url,
-      inputMeta: { trackName, creditCost },
       nodes: ROASTER_NODES,
-      queuePayload: { imageUrl: asset.url },
+      creditCost: TOOL_CREDIT_COST,
     });
 
-    return res.status(200).json(
+    return res.status(202).json(
       new Apiresponse(
-        200,
+        202,
         {
-          job,
           jobId: dbJob.jobId,
-          dbJob,
-          remainingCredits: formatRemainingCredits(reservedUser),
+          type: dbJob.type,
+          resumeId: resume._id,
+          status: dbJob.status,
+          creditsRemaining: chargedUser.credits,
         },
-        "Critique job created successfully"
+        "Resume roast queued"
       )
     );
-  } catch (error) {
-    safeUnlink(file?.path);
-    if (reservedUser) {
-      await refundReservedCredits(userId, reservedUser.isPro, creditCost);
+  } catch (err) {
+    cleanupRequestFiles(req);
+    if (!err?.message?.includes("Failed to enqueue")) {
+      await refundUserCredits(req.user._id, TOOL_CREDIT_COST);
     }
-    throw error;
+    throw err;
   }
 });
 
-export const uploadForAtsEvaluation = asynchandler(async (req, res) => {
-  const resumeFile = req.files?.resumeImage?.[0];
-  const jdFile = req.files?.jdImage?.[0];
-  const bodyResumeUrl = sanitizeTextField(req.body?.resumeImageUrl, 1000);
-  const jdText = sanitizeTextField(req.body?.jdText, MAX_JD_TEXT_LENGTH);
-  const trackName = sanitizeTextField(req.body?.trackName, MAX_TRACK_NAME_LENGTH) || "Default Resume";
-  const userId = req.user._id;
-  const creditCost = 1;
-
-  if ((!resumeFile && !bodyResumeUrl) || (!jdFile && !jdText)) {
-    safeUnlink(resumeFile?.path);
-    safeUnlink(jdFile?.path);
-    throw new ApiError(
-      400,
-      "Resume image (file or resumeImageUrl) and Job Description (image or jdText) are required"
-    );
+const getJobById = asynchandler(async (req, res) => {
+  const { jobId } = req.params;
+  if (!jobId || typeof jobId !== "string") {
+    throw new ApiError(400, "jobId is required");
   }
 
-  let reservedUser = null;
-  try {
-    const owner = await User.findById(userId).select("resume isPro credits");
-    if (!owner) {
-      safeUnlink(resumeFile?.path);
-      safeUnlink(jdFile?.path);
-      throw new ApiError(404, "User not found");
-    }
-    if (!resumeFile && !userOwnsResumeUrl(owner, bodyResumeUrl)) {
-      safeUnlink(jdFile?.path);
-      throw new ApiError(403, "Provided resumeImageUrl does not belong to your resume vault");
-    }
-
-    reservedUser = await reserveUserCredits(userId, creditCost);
-    const [resumeAsset, jdImageUrl] = await Promise.all([
-      resolveResumeAsset({
-        userId,
-        user: owner,
-        file: resumeFile,
-        bodyUrl: bodyResumeUrl,
-      }),
-      jdFile ? uploadJdImage(jdFile) : Promise.resolve(""),
-    ]);
-
-    const { dbJob, job } = await createAndEnqueueJob({
-      userId,
-      type: "resume-evaluation",
-      queueJobName: "evaluate-resume",
-      resumeLinkUsed: resumeAsset.url,
-      jd: jdImageUrl,
-      jdText,
-      inputMeta: { trackName, creditCost },
-      nodes: EVALUATOR_NODES,
-      queuePayload: {
-        resumeImageUrl: resumeAsset.url,
-        imageHash: resumeAsset.imageHash,
-        trackName,
-        jdImageUrl,
-        jdText,
-      },
-    });
-
-    return res.status(200).json(
-      new Apiresponse(
-        200,
-        {
-          job,
-          jobId: dbJob.jobId,
-          dbJob,
-          remainingCredits: formatRemainingCredits(reservedUser),
-        },
-        "ATS Evaluation job created successfully"
-      )
-    );
-  } catch (error) {
-    safeUnlink(resumeFile?.path);
-    safeUnlink(jdFile?.path);
-    if (reservedUser) {
-      await refundReservedCredits(userId, reservedUser.isPro, creditCost);
-    }
-    throw error;
-  }
-});
-
-export const uploadForEnhancement = asynchandler(async (req, res) => {
-  const file = req.file;
-  const bodyResumeUrl = sanitizeTextField(req.body?.resumeImageUrl, 1000);
-  const jdText = sanitizeTextField(req.body?.jdText, MAX_JD_TEXT_LENGTH);
-  const targetRole = sanitizeTextField(req.body?.targetRole, MAX_TARGET_ROLE_LENGTH);
-  const trackName = sanitizeTextField(req.body?.trackName, MAX_TRACK_NAME_LENGTH) || "Default Resume";
-  const userId = req.user._id;
-  const creditCost = 1;
-
-  if (!file && !bodyResumeUrl) {
-    throw new ApiError(400, "Resume image is required for enhancement");
-  }
-
-  let reservedUser = null;
-  try {
-    const owner = await User.findById(userId).select("resume isPro credits");
-    if (!owner) {
-      safeUnlink(file?.path);
-      throw new ApiError(404, "User not found");
-    }
-    if (!file && !userOwnsResumeUrl(owner, bodyResumeUrl)) {
-      throw new ApiError(403, "Provided resumeImageUrl does not belong to your resume vault");
-    }
-
-    reservedUser = await reserveUserCredits(userId, creditCost);
-    const resumeAsset = await resolveResumeAsset({
-      userId,
-      user: owner,
-      file,
-      bodyUrl: bodyResumeUrl,
-    });
-
-    const { dbJob, job } = await createAndEnqueueJob({
-      userId,
-      type: "resume-enhancement",
-      queueJobName: "enhance-resume",
-      resumeLinkUsed: resumeAsset.url,
-      jdText,
-      inputMeta: { targetRole, trackName, creditCost },
-      nodes: ENHANCER_NODES,
-      queuePayload: {
-        resumeImageUrl: resumeAsset.url,
-        imageHash: resumeAsset.imageHash,
-        trackName,
-        jdText,
-        targetRole,
-      },
-    });
-
-    return res.status(200).json(
-      new Apiresponse(
-        200,
-        {
-          job,
-          jobId: dbJob.jobId,
-          dbJob,
-          remainingCredits: formatRemainingCredits(reservedUser),
-        },
-        "Resume enhancement job created successfully"
-      )
-    );
-  } catch (error) {
-    safeUnlink(file?.path);
-    if (reservedUser) {
-      await refundReservedCredits(userId, reservedUser.isPro, creditCost);
-    }
-    throw error;
-  }
-});
-
-export const uploadForProofAudit = asynchandler(async (req, res) => {
-  const file = req.file;
-  const bodyResumeUrl = sanitizeTextField(req.body?.resumeImageUrl, 1000);
-  const trackName = sanitizeTextField(req.body?.trackName, MAX_TRACK_NAME_LENGTH) || "Default Resume";
-  const userId = req.user._id;
-  const creditCost = 1;
-
-  if (!file && !bodyResumeUrl) {
-    throw new ApiError(400, "Resume image or verified resumeImageUrl is required");
-  }
-
-  let reservedUser = null;
-  try {
-    const owner = await User.findById(userId).select("resume isPro credits");
-    if (!owner) {
-      safeUnlink(file?.path);
-      throw new ApiError(404, "User not found");
-    }
-    if (!file && !userOwnsResumeUrl(owner, bodyResumeUrl)) {
-      throw new ApiError(403, "Provided resumeImageUrl does not belong to your resume vault");
-    }
-
-    reservedUser = await reserveUserCredits(userId, creditCost);
-    const resumeAsset = await resolveResumeAsset({
-      userId,
-      user: owner,
-      file,
-      bodyUrl: bodyResumeUrl,
-    });
-
-    const { dbJob, job } = await createAndEnqueueJob({
-      userId,
-      type: "proof-audit",
-      queueJobName: "proof-audit",
-      resumeLinkUsed: resumeAsset.url,
-      inputMeta: { trackName, creditCost },
-      nodes: PROOF_AUDIT_NODES,
-      queuePayload: {
-        resumeImageUrl: resumeAsset.url,
-        imageHash: resumeAsset.imageHash,
-        trackName,
-      },
-    });
-
-    return res.status(200).json(
-      new Apiresponse(
-        200,
-        {
-          job,
-          jobId: dbJob.jobId,
-          dbJob,
-          remainingCredits: formatRemainingCredits(reservedUser),
-        },
-        "Proof audit job created successfully"
-      )
-    );
-  } catch (error) {
-    safeUnlink(file?.path);
-    if (reservedUser) {
-      await refundReservedCredits(userId, reservedUser.isPro, creditCost);
-    }
-    throw error;
-  }
-});
-
-export const uploadForInterviewBrief = asynchandler(async (req, res) => {
-  const resumeFile = req.files?.resumeImage?.[0] || req.file;
-  const jdFile = req.files?.jdImage?.[0];
-  const bodyResumeUrl = sanitizeTextField(req.body?.resumeImageUrl, 1000);
-  const jdText = sanitizeTextField(req.body?.jdText, MAX_JD_TEXT_LENGTH);
-  const targetRole = sanitizeTextField(req.body?.targetRole, MAX_TARGET_ROLE_LENGTH);
-  const trackName = sanitizeTextField(req.body?.trackName, MAX_TRACK_NAME_LENGTH) || "Default Resume";
-  const userId = req.user._id;
-  const creditCost = 1;
-
-  if (!resumeFile && !bodyResumeUrl) {
-    safeUnlink(jdFile?.path);
-    throw new ApiError(400, "Resume image or verified resumeImageUrl is required");
-  }
-
-  let reservedUser = null;
-  try {
-    const owner = await User.findById(userId).select("resume isPro credits");
-    if (!owner) {
-      safeUnlink(resumeFile?.path);
-      safeUnlink(jdFile?.path);
-      throw new ApiError(404, "User not found");
-    }
-    if (!resumeFile && !userOwnsResumeUrl(owner, bodyResumeUrl)) {
-      safeUnlink(jdFile?.path);
-      throw new ApiError(403, "Provided resumeImageUrl does not belong to your resume vault");
-    }
-
-    reservedUser = await reserveUserCredits(userId, creditCost);
-    const [resumeAsset, jdImageUrl] = await Promise.all([
-      resolveResumeAsset({
-        userId,
-        user: owner,
-        file: resumeFile,
-        bodyUrl: bodyResumeUrl,
-      }),
-      jdFile ? uploadJdImage(jdFile) : Promise.resolve(""),
-    ]);
-
-    const { dbJob, job } = await createAndEnqueueJob({
-      userId,
-      type: "interview-brief",
-      queueJobName: "interview-brief",
-      resumeLinkUsed: resumeAsset.url,
-      jd: jdImageUrl,
-      jdText,
-      inputMeta: { targetRole, trackName, creditCost },
-      nodes: INTERVIEW_NODES,
-      queuePayload: {
-        resumeImageUrl: resumeAsset.url,
-        imageHash: resumeAsset.imageHash,
-        trackName,
-        jdImageUrl,
-        jdText,
-        targetRole,
-      },
-    });
-
-    return res.status(200).json(
-      new Apiresponse(
-        200,
-        {
-          job,
-          jobId: dbJob.jobId,
-          dbJob,
-          remainingCredits: formatRemainingCredits(reservedUser),
-        },
-        "Interview defense brief job created successfully"
-      )
-    );
-  } catch (error) {
-    safeUnlink(resumeFile?.path);
-    safeUnlink(jdFile?.path);
-    if (reservedUser) {
-      await refundReservedCredits(userId, reservedUser.isPro, creditCost);
-    }
-    throw error;
-  }
-});
-
-export const uploadForVersionCompare = asynchandler(async (req, res) => {
-  const resumeFileA = req.files?.resumeImageA?.[0];
-  const resumeFileB = req.files?.resumeImageB?.[0];
-  const bodyResumeUrlA = sanitizeTextField(req.body?.resumeImageUrlA, 1000);
-  const bodyResumeUrlB = sanitizeTextField(req.body?.resumeImageUrlB, 1000);
-  const jdText = sanitizeTextField(req.body?.jdText, MAX_JD_TEXT_LENGTH);
-  const targetRole = sanitizeTextField(req.body?.targetRole, MAX_TARGET_ROLE_LENGTH);
-  const trackName = sanitizeTextField(req.body?.trackName, MAX_TRACK_NAME_LENGTH) || "Default Resume";
-  const userId = req.user._id;
-  const creditCost = 1;
-
-  if ((!resumeFileA && !bodyResumeUrlA) || (!resumeFileB && !bodyResumeUrlB)) {
-    safeUnlink(resumeFileA?.path);
-    safeUnlink(resumeFileB?.path);
-    throw new ApiError(
-      400,
-      "Both resumeImageA and resumeImageB (or verified URLs) are required"
-    );
-  }
-
-  let reservedUser = null;
-  try {
-    const owner = await User.findById(userId).select("resume isPro credits");
-    if (!owner) {
-      safeUnlink(resumeFileA?.path);
-      safeUnlink(resumeFileB?.path);
-      throw new ApiError(404, "User not found");
-    }
-    if (!resumeFileA && !userOwnsResumeUrl(owner, bodyResumeUrlA)) {
-      safeUnlink(resumeFileB?.path);
-      throw new ApiError(403, "Provided resumeImageUrlA does not belong to your resume vault");
-    }
-    if (!resumeFileB && !userOwnsResumeUrl(owner, bodyResumeUrlB)) {
-      safeUnlink(resumeFileA?.path);
-      throw new ApiError(403, "Provided resumeImageUrlB does not belong to your resume vault");
-    }
-
-    reservedUser = await reserveUserCredits(userId, creditCost);
-    const [assetA, assetB] = await Promise.all([
-      resolveResumeAsset({
-        userId,
-        user: owner,
-        file: resumeFileA,
-        bodyUrl: bodyResumeUrlA,
-      }),
-      resolveResumeAsset({
-        userId,
-        user: owner,
-        file: resumeFileB,
-        bodyUrl: bodyResumeUrlB,
-      }),
-    ]);
-
-    const { dbJob, job } = await createAndEnqueueJob({
-      userId,
-      type: "version-compare",
-      queueJobName: "version-compare",
-      resumeLinkUsed: assetA.url,
-      secondaryResumeLink: assetB.url,
-      jdText,
-      inputMeta: { targetRole, trackName, creditCost },
-      nodes: COMPARATOR_NODES,
-      queuePayload: {
-        resumeImageUrlA: assetA.url,
-        resumeImageUrlB: assetB.url,
-        imageHashA: assetA.imageHash,
-        imageHashB: assetB.imageHash,
-        trackName,
-        jdText,
-        targetRole,
-      },
-    });
-
-    return res.status(200).json(
-      new Apiresponse(
-        200,
-        {
-          job,
-          jobId: dbJob.jobId,
-          dbJob,
-          remainingCredits: formatRemainingCredits(reservedUser),
-        },
-        "Version comparison job created successfully"
-      )
-    );
-  } catch (error) {
-    safeUnlink(resumeFileA?.path);
-    safeUnlink(resumeFileB?.path);
-    if (reservedUser) {
-      await refundReservedCredits(userId, reservedUser.isPro, creditCost);
-    }
-    throw error;
-  }
-});
-
-const getHistoryByTypes = (types, message) =>
-  asynchandler(async (req, res) => {
-    const queryType = Array.isArray(types) ? { $in: types } : types;
-    const history = await Job.find({
-      user: req.user._id,
-      type: queryType,
-    }).sort({ createdAt: -1 });
-
-    return res.status(200).json(new Apiresponse(200, history, message));
-  });
-
-export const getRoastHistory = getHistoryByTypes(
-  "roast",
-  "Critique history fetched successfully"
-);
-export const getEvaluationHistory = getHistoryByTypes(
-  "resume-evaluation",
-  "ATS evaluation history fetched successfully"
-);
-export const getEnhancementHistory = getHistoryByTypes(
-  "resume-enhancement",
-  "Resume enhancement history fetched successfully"
-);
-export const getProofAuditHistory = getHistoryByTypes(
-  ["proof-audit", "claim-audit"],
-  "Proof audit history fetched successfully"
-);
-export const getInterviewBriefHistory = getHistoryByTypes(
-  ["interview-brief", "interview-prep"],
-  "Interview brief history fetched successfully"
-);
-export const getComparisonHistory = getHistoryByTypes(
-  ["version-compare", "resume-compare"],
-  "Version comparison history fetched successfully"
-);
-
-export const getUnifiedHistory = asynchandler(async (req, res) => {
-  const userId = req.user._id;
-  const filter = { user: userId };
-
-  if (typeof req.query.type === "string" && JOB_TYPES.has(req.query.type)) {
-    filter.type = req.query.type;
-  }
-  if (
-    typeof req.query.status === "string" &&
-    JOB_STATUSES.has(req.query.status.toUpperCase())
-  ) {
-    filter.status = req.query.status.toUpperCase();
-  }
-
-  const parsedPage = Number.parseInt(String(req.query.page ?? "1"), 10);
-  const parsedLimit = Number.parseInt(String(req.query.limit ?? "20"), 10);
-  const page = Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : 1;
-  const limit =
-    Number.isFinite(parsedLimit) && parsedLimit > 0
-      ? Math.min(parsedLimit, 100)
-      : 20;
-  const skip = (page - 1) * limit;
-
-  const [items, total] = await Promise.all([
-    Job.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
-    Job.countDocuments(filter),
-  ]);
-
-  return res.status(200).json(
-    new Apiresponse(
-      200,
-      {
-        items,
-        pagination: {
-          page,
-          limit,
-          total,
-          totalPages: Math.max(1, Math.ceil(total / limit)),
-        },
-      },
-      "Unified history fetched successfully"
-    )
-  );
-});
-
-const getActiveJobsByName = (queueJobName, message) =>
-  asynchandler(async (req, res) => {
-    const userId = req.user._id.toString();
-    const jobs = await mainqueue.getJobs(["waiting", "active", "delayed"]);
-    const userJobs = jobs.filter(
-      (job) => job.name === queueJobName && job.data.userId === userId
-    );
-    const jobsData = await Promise.all(
-      userJobs.map(async (job) => ({
-        jobId: job.data.jobId || job.id,
-        state: await job.getState(),
-        progress: job.progress,
-      }))
-    );
-    return res.status(200).json(new Apiresponse(200, jobsData, message));
-  });
-
-export const getActiveRoastJobs = getActiveJobsByName(
-  "resume-roaster",
-  "Active roast jobs fetched"
-);
-export const getActiveEvaluationJobs = getActiveJobsByName(
-  "evaluate-resume",
-  "Active evaluation jobs fetched"
-);
-export const getActiveEnhancementJobs = getActiveJobsByName(
-  "enhance-resume",
-  "Active enhancement jobs fetched"
-);
-
-export const getJobById = asynchandler(async (req, res) => {
-  const jobId = sanitizeTextField(req.params?.jobId, 128);
-  if (!jobId) {
-    throw new ApiError(400, "Job ID is required");
-  }
-
-  const jobDoc = await Job.findOne({ jobId, user: req.user._id });
-  if (!jobDoc) {
+  const job = await Job.findOne({ jobId, user: req.user._id }).lean();
+  if (!job) {
     throw new ApiError(404, "Job not found");
   }
 
-  return res.status(200).json(new Apiresponse(200, jobDoc, "Job fetched successfully"));
+  return res
+    .status(200)
+    .json(new Apiresponse(200, { job }, "Job fetched successfully"));
 });
 
-export const streamJobProgress = asynchandler(async (req, res) => {
-  const jobId = sanitizeTextField(req.params?.jobId, 128);
-  if (!jobId) {
-    throw new ApiError(400, "Job ID is required");
+const streamJobProgress = asynchandler(async (req, res) => {
+  const { jobId } = req.params;
+  if (!jobId || typeof jobId !== "string") {
+    throw new ApiError(400, "jobId is required");
   }
 
-  const jobDoc = await Job.findOne({ jobId, user: req.user._id });
-  if (!jobDoc) {
+  const job = await Job.findOne({ jobId, user: req.user._id }).lean();
+  if (!job) {
     throw new ApiError(404, "Job not found");
   }
 
@@ -788,26 +366,35 @@ export const streamJobProgress = asynchandler(async (req, res) => {
     res.flushHeaders();
   }
 
-  const snapshot = {
-    jobId: jobDoc.jobId,
-    event: "snapshot",
-    overallStatus: jobDoc.status,
-    nodeProgress: jobDoc.nodeProgress,
-    metrics: jobDoc.metrics,
-    result: jobDoc.result,
-    timestamp: new Date().toISOString(),
+  const writeEvent = (eventName, data) => {
+    if (res.writableEnded) return;
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
-  res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+  writeEvent("snapshot", {
+    jobId: job.jobId,
+    type: job.type,
+    mode: job.mode,
+    status: job.status,
+    nodeProgress: job.nodeProgress || [],
+    metrics: job.metrics || null,
+    result: job.result || null,
+  });
 
-  if (jobDoc.status === "COMPLETED" || jobDoc.status === "FAILED") {
+  if (job.status === "COMPLETED" || job.status === "FAILED") {
     res.end();
     return;
   }
 
-  const channel = getJobChannel(jobId);
   const subscriber = createRedisClient();
+  const channel = getJobChannel(jobId);
   let closed = false;
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(": heartbeat\n\n");
+    }
+  }, 20000);
 
   const cleanup = async () => {
     if (closed) return;
@@ -815,260 +402,163 @@ export const streamJobProgress = asynchandler(async (req, res) => {
     clearInterval(heartbeat);
     try {
       await subscriber.unsubscribe(channel);
+    } catch {
+      void 0;
+    }
+    try {
       await subscriber.quit();
     } catch {
-      subscriber.disconnect();
+      if (typeof subscriber.disconnect === "function") {
+        subscriber.disconnect();
+      }
+    }
+    if (!res.writableEnded) {
+      res.end();
     }
   };
 
-  const heartbeat = setInterval(() => {
-    if (!closed) {
-      res.write(": heartbeat\n\n");
-    }
-  }, HEARTBEAT_INTERVAL_MS);
-
-  subscriber.on("error", (err) => {
-    console.error("SSE Redis subscriber error:", err.message);
+  subscriber.on("error", () => {
+    void 0;
   });
 
   subscriber.on("message", async (incomingChannel, message) => {
     if (incomingChannel !== channel || closed) return;
-    res.write(`data: ${message}\n\n`);
     try {
       const parsed = JSON.parse(message);
-      if (parsed.overallStatus === "COMPLETED" || parsed.overallStatus === "FAILED") {
+      writeEvent(parsed.event || "node_progress", parsed);
+      if (
+        parsed.overallStatus === "COMPLETED" ||
+        parsed.overallStatus === "FAILED" ||
+        parsed.event === "job_completed" ||
+        parsed.event === "job_failed"
+      ) {
         await cleanup();
-        res.end();
       }
     } catch {
-      return;
+      void 0;
     }
   });
 
   await subscriber.subscribe(channel);
-
-  req.on("close", () => {
-    cleanup();
-  });
+  req.on("close", cleanup);
 });
 
-export const toggleJobShareLink = asynchandler(async (req, res) => {
-  const jobId = sanitizeTextField(req.params?.jobId, 128);
-  if (!jobId) {
-    throw new ApiError(400, "Job ID is required");
-  }
-
-  const jobDoc = await Job.findOne({ jobId, user: req.user._id });
-  if (!jobDoc) {
-    throw new ApiError(404, "Job not found");
-  }
-
-  const requestedEnabled =
-    typeof req.body?.enabled === "boolean" ? req.body.enabled : !jobDoc.shareEnabled;
-  jobDoc.shareEnabled = requestedEnabled;
-
-  if (requestedEnabled && !jobDoc.shareToken) {
-    jobDoc.shareToken = crypto.randomBytes(24).toString("base64url");
-  }
-
-  await jobDoc.save();
-
-  return res.status(200).json(
-    new Apiresponse(
-      200,
-      {
-        shareEnabled: jobDoc.shareEnabled,
-        shareToken: jobDoc.shareEnabled ? jobDoc.shareToken : null,
-        sharePath: jobDoc.shareEnabled ? `/share/${jobDoc.shareToken}` : null,
-      },
-      jobDoc.shareEnabled ? "Share link enabled" : "Share link disabled"
-    )
+const fetchPaginatedHistory = async (req, forcedType = null) => {
+  const page = Math.max(1, Number.parseInt(String(req.query.page || "1"), 10) || 1);
+  const limit = Math.min(
+    100,
+    Math.max(1, Number.parseInt(String(req.query.limit || "20"), 10) || 20)
   );
+  const skip = (page - 1) * limit;
+
+  const filter = { user: req.user._id };
+
+  if (forcedType) {
+    filter.type = forcedType;
+  } else if (req.query.type) {
+    const requestedType = String(req.query.type).trim();
+    const allowedTypes = [
+      "ats-evaluation",
+      "ats-enhancement",
+      "roast",
+      "resume-skill-extract",
+      "latex-convert",
+    ];
+    if (!allowedTypes.includes(requestedType)) {
+      throw new ApiError(400, "Invalid history type filter");
+    }
+    filter.type = requestedType;
+  } else {
+    filter.type = { $in: USER_TOOL_TYPES };
+  }
+
+  if (req.query.mode) {
+    const requestedMode = String(req.query.mode).trim();
+    if (!["normal", "jd-tailored"].includes(requestedMode)) {
+      throw new ApiError(400, "Invalid mode filter");
+    }
+    filter.mode = requestedMode;
+  }
+
+  if (req.query.resumeId) {
+    const resumeId = String(req.query.resumeId).trim();
+    if (!mongoose.isValidObjectId(resumeId)) {
+      throw new ApiError(400, "Invalid resumeId filter");
+    }
+    filter.resume = resumeId;
+  }
+
+  const [items, total] = await Promise.all([
+    Job.find(filter)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .populate("resume", "name imageUrl latexStatus extractionStatus")
+      .lean(),
+    Job.countDocuments(filter),
+  ]);
+
+  return {
+    items,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+  };
+};
+
+const getUnifiedHistory = asynchandler(async (req, res) => {
+  const data = await fetchPaginatedHistory(req);
+  return res
+    .status(200)
+    .json(new Apiresponse(200, data, "History fetched successfully"));
 });
 
-export const getSharedJobReport = asynchandler(async (req, res) => {
-  const token = sanitizeTextField(req.params?.token, 128);
-  if (!token) {
-    throw new ApiError(400, "Share token is required");
-  }
+const getEvaluationHistory = asynchandler(async (req, res) => {
+  const data = await fetchPaginatedHistory(req, "ats-evaluation");
+  return res
+    .status(200)
+    .json(new Apiresponse(200, data, "Evaluation history fetched successfully"));
+});
 
-  const jobDoc = await Job.findOne({
-    shareToken: token,
-    shareEnabled: true,
-  });
+const getEnhancementHistory = asynchandler(async (req, res) => {
+  const data = await fetchPaginatedHistory(req, "ats-enhancement");
+  return res
+    .status(200)
+    .json(new Apiresponse(200, data, "Enhancement history fetched successfully"));
+});
 
-  if (!jobDoc) {
-    throw new ApiError(404, "Shared report not found or disabled");
-  }
+const getRoastHistory = asynchandler(async (req, res) => {
+  const data = await fetchPaginatedHistory(req, "roast");
+  return res
+    .status(200)
+    .json(new Apiresponse(200, data, "Roast history fetched successfully"));
+});
 
-  const sanitized = {
-    jobId: jobDoc.jobId,
-    type: jobDoc.type,
-    status: jobDoc.status,
-    resumeLinkUsed: jobDoc.resumeLinkUsed,
-    secondaryResumeLink: jobDoc.secondaryResumeLink || "",
-    jd: jobDoc.jd || "",
-    inputMeta: {
-      targetRole: jobDoc.inputMeta?.targetRole || "",
-      trackName: jobDoc.inputMeta?.trackName || "Default Resume",
-    },
-    result: jobDoc.result,
-    mentorNotes: jobDoc.mentorNotes || [],
-    metrics: jobDoc.metrics || {},
-    createdAt: jobDoc.createdAt,
-    updatedAt: jobDoc.updatedAt,
-  };
+const getActiveJobs = asynchandler(async (req, res) => {
+  const jobs = await Job.find({
+    user: req.user._id,
+    status: { $in: ["WAITING", "ACTIVE"] },
+  })
+    .sort({ createdAt: -1 })
+    .lean();
 
   return res
     .status(200)
-    .json(new Apiresponse(200, sanitized, "Shared report fetched successfully"));
+    .json(new Apiresponse(200, { jobs }, "Active jobs fetched successfully"));
 });
 
-export const addMentorNote = asynchandler(async (req, res) => {
-  const token = sanitizeTextField(req.params?.token, 128);
-  const authorName = sanitizeTextField(req.body?.authorName, 80);
-  const section = sanitizeTextField(req.body?.section, 80) || "General";
-  const note = sanitizeTextField(req.body?.note, 600);
-
-  if (!token) {
-    throw new ApiError(400, "Share token is required");
-  }
-  if (!authorName || !note) {
-    throw new ApiError(400, "authorName and note are required");
-  }
-
-  const jobDoc = await Job.findOne({
-    shareToken: token,
-    shareEnabled: true,
-  });
-
-  if (!jobDoc) {
-    throw new ApiError(404, "Shared report not found or disabled");
-  }
-  if ((jobDoc.mentorNotes || []).length >= MAX_MENTOR_NOTES_PER_JOB) {
-    throw new ApiError(429, "Maximum number of mentor notes reached for this report");
-  }
-
-  const newNote = {
-    authorName,
-    section,
-    note,
-    createdAt: new Date(),
-  };
-
-  jobDoc.mentorNotes.push(newNote);
-  await jobDoc.save();
-
-  return res
-    .status(201)
-    .json(new Apiresponse(201, newNote, "Mentor note added successfully"));
-});
-
-export const getUserAnalytics = asynchandler(async (req, res) => {
-  const userId = req.user._id;
-  const [user, jobs] = await Promise.all([
-    User.findById(userId).select("credits isPro"),
-    Job.find({ user: userId }).sort({ createdAt: 1 }),
-  ]);
-
-  if (!user) {
-    throw new ApiError(404, "User not found");
-  }
-
-  const runsByType = {
-    roast: 0,
-    "resume-evaluation": 0,
-    "resume-enhancement": 0,
-    "proof-audit": 0,
-    "interview-brief": 0,
-    "version-compare": 0,
-  };
-
-  let evaluationScoreSum = 0;
-  let evaluationScoreCount = 0;
-  const scoreProgression = [];
-  const missingSkillCounts = new Map();
-
-  for (const job of jobs) {
-    const bucketType =
-      job.type === "claim-audit"
-        ? "proof-audit"
-        : job.type === "interview-prep"
-          ? "interview-brief"
-          : job.type === "resume-compare"
-            ? "version-compare"
-            : job.type;
-    if (Object.prototype.hasOwnProperty.call(runsByType, bucketType)) {
-      runsByType[bucketType] += 1;
-    }
-    if (job.type === "resume-evaluation" && job.status === "COMPLETED" && job.result) {
-      const score = Number(job.result.overall_score);
-      if (Number.isFinite(score)) {
-        evaluationScoreSum += score;
-        evaluationScoreCount += 1;
-        scoreProgression.push({
-          jobId: job.jobId,
-          score,
-          finalFit: job.result.final_fit || "",
-          createdAt: job.createdAt,
-        });
-      }
-      const missingSkills = Array.isArray(job.result.missing_mandatory_skills)
-        ? job.result.missing_mandatory_skills
-        : [];
-      for (const skill of missingSkills) {
-        if (typeof skill !== "string") continue;
-        const normalized = skill.trim();
-        if (!normalized) continue;
-        missingSkillCounts.set(normalized, (missingSkillCounts.get(normalized) || 0) + 1);
-      }
-    }
-  }
-
-  const topMissingSkills = Array.from(missingSkillCounts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10)
-    .map(([skill, count]) => ({ skill, count }));
-
-  return res.status(200).json(
-    new Apiresponse(
-      200,
-      {
-        totalRuns: jobs.length,
-        runsByType,
-        averageAtsScore:
-          evaluationScoreCount > 0
-            ? Math.round((evaluationScoreSum / evaluationScoreCount) * 10) / 10
-            : 0,
-        scoreProgression,
-        remainingCredits: user.isPro ? "Unlimited" : user.credits,
-        isPro: user.isPro,
-        topMissingSkills,
-      },
-      "Analytics summary fetched successfully"
-    )
-  );
-});
-
-export const getMyResumeLinks = asynchandler(async (req, res) => {
-  const userId = req.user._id;
-  const user = await User.findById(userId).select("resume");
-
-  if (!user) {
-    throw new ApiError(404, "User not found");
-  }
-
-  const allLinks = user.resume.flatMap((item) => item.links);
-
-  return res.status(200).json(
-    new Apiresponse(
-      200,
-      {
-        totalLinks: allLinks.length,
-        links: allLinks,
-        resumeHistory: user.resume,
-      },
-      "Resume links fetched successfully"
-    )
-  );
-});
+export {
+  evaluateResume,
+  enhanceResume,
+  roastResume,
+  getJobById,
+  streamJobProgress,
+  getUnifiedHistory,
+  getEvaluationHistory,
+  getEnhancementHistory,
+  getRoastHistory,
+  getActiveJobs,
+};

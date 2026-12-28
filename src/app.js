@@ -4,11 +4,11 @@ import cookieParser from "cookie-parser";
 import cors from "cors";
 import mongoose from "mongoose";
 import { createRequire } from "module";
-import userrouter from "./routes/user.routes.js";
-import resumeroutes from "./routes/resume.routes.js";
-import paymentroutes from "./routes/payment.routes.js";
-import jobroutes from "./routes/job.routes.js";
-import shareroutes from "./routes/share.routes.js";
+import usersRouter from "./routes/users.routes.js";
+import resumesRouter from "./routes/resumes.routes.js";
+import latexRouter from "./routes/latex.routes.js";
+import uploadsRouter from "./routes/uploads.routes.js";
+import paymentRoutes from "./routes/payment.routes.js";
 
 const require = createRequire(import.meta.url);
 const swaggerUi = require("swagger-ui-express");
@@ -17,6 +17,8 @@ const swaggerDocument = require("./utils/swagger-output.json");
 const app = express();
 const server = http.createServer(app);
 
+app.set("trust proxy", 1);
+
 app.use(
   cors({
     origin: process.env.CORS_ORIGIN || "http://localhost:3000",
@@ -24,22 +26,23 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: "200kb" }));
+app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
-app.use(express.urlencoded({ extended: true, limit: "16kb" }));
+app.use(express.urlencoded({ extended: true, limit: "200kb" }));
 app.use(express.static("public"));
 
 app.get("/", (req, res) => {
   res.json({
     name: "Graph CV API",
     version: "2.0.0",
+    architecture: "decoupled-profile-first",
     status: "ok",
     docs: "/api-docs",
     endpoints: {
-      users: "/users/api/v1",
-      resume: "/resume/api/v1",
-      jobs: "/jobs",
-      share: "/share",
+      users: "/api/v1/users",
+      resumes: "/api/v1/resumes",
+      latex: "/api/v1/latex",
+      uploads: "/api/v1/uploads",
       payments: "/payments",
       health: "/health",
     },
@@ -54,25 +57,29 @@ app.get("/health", (req, res) => {
   });
 });
 
-app.use("/users/api/v1", userrouter);
-app.use("/resume/api/v1", resumeroutes);
-app.use("/jobs", jobroutes);
-app.use("/share", shareroutes);
-app.use("/payments", paymentroutes);
+app.use("/api/v1/users", usersRouter);
+app.use("/api/v1/resumes", resumesRouter);
+app.use("/api/v1/latex", latexRouter);
+app.use("/api/v1/uploads", uploadsRouter);
+app.use("/payments", paymentRoutes);
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 
 app.use((err, req, res, next) => {
+  if (err?.code === "LIMIT_FILE_SIZE") {
+    return res.status(413).json({
+      success: false,
+      message: "Image upload exceeds maximum allowed size of 8 MB",
+    });
+  }
   if (
     err?.name === "MongooseError" ||
     err?.name === "MongoNetworkError" ||
     (err?.message && err.message.includes("buffering timed out"))
   ) {
-    if (req.method === "GET") {
-      return res.json(req.path.endsWith("s") || req.path.endsWith("s/") ? [] : {});
-    }
-    return res
-      .status(503)
-      .json({ error: "Service temporarily unavailable (database offline)" });
+    return res.status(503).json({
+      success: false,
+      message: "Service temporarily unavailable (database offline)",
+    });
   }
   const status = err?.Statuscode || err?.status || 500;
   return res.status(status).json({

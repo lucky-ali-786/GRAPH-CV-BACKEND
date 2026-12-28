@@ -1,9 +1,9 @@
 {
   "swagger": "2.0",
   "info": {
-    "title": "Graph CV API v2",
+    "title": "Graph CV API",
     "version": "2.0.0",
-    "description": "Multi-agent resume intelligence API powered by Adaption AI, LangGraph, BullMQ, MongoDB, and Redis Pub/Sub SSE streaming"
+    "description": "Decoupled profile-first career intelligence backend powered by Adaption AI, deterministic Regex ATS scoring, lazy cached LaTeX editing, LangGraph, BullMQ, MongoDB, and Redis Pub/Sub SSE streaming."
   },
   "host": "localhost:3000",
   "basePath": "/",
@@ -31,7 +31,7 @@
         }
       }
     },
-    "/users/api/v1/register": {
+    "/api/v1/users/register": {
       "post": {
         "description": "",
         "parameters": [
@@ -44,6 +44,9 @@
                 "name": {
                   "example": "any"
                 },
+                "username": {
+                  "example": "any"
+                },
                 "email": {
                   "example": "any"
                 },
@@ -55,13 +58,13 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "OK"
+          "201": {
+            "description": "Created"
           }
         }
       }
     },
-    "/users/api/v1/login": {
+    "/api/v1/users/login": {
       "post": {
         "description": "",
         "parameters": [
@@ -74,6 +77,9 @@
                 "email": {
                   "example": "any"
                 },
+                "username": {
+                  "example": "any"
+                },
                 "password": {
                   "example": "any"
                 }
@@ -88,7 +94,7 @@
         }
       }
     },
-    "/users/api/v1/logout": {
+    "/api/v1/users/logout": {
       "post": {
         "description": "",
         "parameters": [
@@ -105,7 +111,7 @@
         }
       }
     },
-    "/users/api/v1/getcurrentuser": {
+    "/api/v1/users/getcurrentuser": {
       "get": {
         "description": "",
         "parameters": [
@@ -122,7 +128,365 @@
         }
       }
     },
-    "/resume/api/v1/upload": {
+    "/api/v1/users/profile": {
+      "get": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      },
+      "patch": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "example": "any"
+                },
+                "username": {
+                  "example": "any"
+                }
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/api/v1/users/skills": {
+      "post": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      },
+      "put": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/api/v1/users/skills/{skillName}": {
+      "delete": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "skillName",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/api/v1/resumes/": {
+      "post": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      },
+      "get": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/resumes/{resumeId}": {
+      "get": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      },
+      "patch": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/resumes/{resumeId}/re-extract-skills": {
+      "post": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/latex/{resumeId}/import": {
+      "post": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/latex/{resumeId}": {
+      "get": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      },
+      "put": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/latex/{resumeId}/apply-skills": {
+      "post": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/latex/{resumeId}/export/tex": {
+      "get": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/latex/{resumeId}/export/pdf": {
+      "post": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "resumeId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/uploads/evaluate": {
       "post": {
         "description": "",
         "parameters": [
@@ -139,7 +503,7 @@
         }
       }
     },
-    "/resume/api/v1/evaluate": {
+    "/api/v1/uploads/enhance": {
       "post": {
         "description": "",
         "parameters": [
@@ -156,7 +520,7 @@
         }
       }
     },
-    "/resume/api/v1/enhance": {
+    "/api/v1/uploads/roast": {
       "post": {
         "description": "",
         "parameters": [
@@ -173,7 +537,7 @@
         }
       }
     },
-    "/resume/api/v1/audit-proof": {
+    "/api/v1/uploads/upload": {
       "post": {
         "description": "",
         "parameters": [
@@ -190,211 +554,7 @@
         }
       }
     },
-    "/resume/api/v1/interview-brief": {
-      "post": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/compare": {
-      "post": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/active/roasts": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/active/evaluations": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/active/enhancements": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/history/all": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/history/roasts": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/history/evaluations": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/history/enhancements": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/history/proof-audits": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/history/interview-briefs": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/history/comparisons": {
-      "get": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/jobs/{jobId}": {
+    "/api/v1/uploads/jobs/{jobId}": {
       "get": {
         "description": "",
         "parameters": [
@@ -417,7 +577,7 @@
         }
       }
     },
-    "/resume/api/v1/jobs/{jobId}/stream": {
+    "/api/v1/uploads/jobs/{jobId}/stream": {
       "get": {
         "description": "",
         "parameters": [
@@ -440,30 +600,7 @@
         }
       }
     },
-    "/resume/api/v1/jobs/{jobId}/share": {
-      "post": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "jobId",
-            "in": "path",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/resume/api/v1/analytics/summary": {
+    "/api/v1/uploads/history": {
       "get": {
         "description": "",
         "parameters": [
@@ -480,7 +617,7 @@
         }
       }
     },
-    "/resume/api/v1/myresumes": {
+    "/api/v1/uploads/history/evaluations": {
       "get": {
         "description": "",
         "parameters": [
@@ -497,16 +634,10 @@
         }
       }
     },
-    "/jobs/{jobId}": {
+    "/api/v1/uploads/history/enhancements": {
       "get": {
         "description": "",
         "parameters": [
-          {
-            "name": "jobId",
-            "in": "path",
-            "required": true,
-            "type": "string"
-          },
           {
             "name": "Authorization",
             "in": "header",
@@ -520,16 +651,10 @@
         }
       }
     },
-    "/jobs/{jobId}/stream": {
+    "/api/v1/uploads/history/roasts": {
       "get": {
         "description": "",
         "parameters": [
-          {
-            "name": "jobId",
-            "in": "path",
-            "required": true,
-            "type": "string"
-          },
           {
             "name": "Authorization",
             "in": "header",
@@ -543,55 +668,13 @@
         }
       }
     },
-    "/jobs/{jobId}/share": {
-      "post": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "jobId",
-            "in": "path",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/share/{token}": {
+    "/api/v1/uploads/active/jobs": {
       "get": {
         "description": "",
         "parameters": [
           {
-            "name": "token",
-            "in": "path",
-            "required": true,
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/share/{token}/notes": {
-      "post": {
-        "description": "",
-        "parameters": [
-          {
-            "name": "token",
-            "in": "path",
-            "required": true,
+            "name": "Authorization",
+            "in": "header",
             "type": "string"
           }
         ],

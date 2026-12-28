@@ -7,7 +7,6 @@ const MODELS = {
   fastVision: process.env.ADAPTION_VISION_MODEL || "qwen3.5-397b",
   deepVision: process.env.ADAPTION_DEEP_MODEL || "deepseek-v4.1-flash-1017",
   synthesizer: process.env.ADAPTION_SYNTH_MODEL || "glm-5.2",
-  search: process.env.ADAPTION_SEARCH_MODEL || "glm-5.2",
 };
 
 const getApiKey = () => {
@@ -51,7 +50,7 @@ const isAllowedCloudinaryUrl = (rawUrl) => {
   return host === "cloudinary.com" || host.endsWith(".cloudinary.com");
 };
 
-const fetchCloudinaryImageAsBuffer = async (imageUrl) => {
+const fetchCloudinaryImageAsDataUrl = async (imageUrl) => {
   if (!isAllowedCloudinaryUrl(imageUrl)) {
     throw new Error("Invalid image URL: only HTTPS Cloudinary URLs are permitted");
   }
@@ -82,7 +81,9 @@ const fetchCloudinaryImageAsBuffer = async (imageUrl) => {
       }
     }
 
-    const rawMime = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() || "image/jpeg";
+    const rawMime =
+      response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ||
+      "image/jpeg";
     const mimeType = ALLOWED_MIME_TYPES.has(rawMime) ? rawMime : "image/jpeg";
 
     if (!response.body) {
@@ -90,10 +91,7 @@ const fetchCloudinaryImageAsBuffer = async (imageUrl) => {
       if (arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
         throw new Error("Image exceeds maximum allowed size of 10 MB");
       }
-      return {
-        buffer: Buffer.from(arrayBuffer),
-        mimeType,
-      };
+      return `data:${mimeType};base64,${Buffer.from(arrayBuffer).toString("base64")}`;
     }
 
     const reader = response.body.getReader();
@@ -111,18 +109,10 @@ const fetchCloudinaryImageAsBuffer = async (imageUrl) => {
       chunks.push(Buffer.from(value));
     }
 
-    return {
-      buffer: Buffer.concat(chunks, totalBytes),
-      mimeType,
-    };
+    return `data:${mimeType};base64,${Buffer.concat(chunks, totalBytes).toString("base64")}`;
   } finally {
     clearTimeout(timeoutId);
   }
-};
-
-const fetchCloudinaryImageAsDataUrl = async (imageUrl) => {
-  const { buffer, mimeType } = await fetchCloudinaryImageAsBuffer(imageUrl);
-  return `data:${mimeType};base64,${buffer.toString("base64")}`;
 };
 
 const parseModelJson = (rawText) => {
@@ -150,25 +140,6 @@ const parseModelJson = (rawText) => {
   }
 };
 
-const buildUserContent = (prompt, imageDataUrl, imageDataUrls) => {
-  const urls = [];
-  if (Array.isArray(imageDataUrls)) {
-    for (const item of imageDataUrls) {
-      if (item && typeof item === "string") urls.push(item);
-    }
-  }
-  if (imageDataUrl && typeof imageDataUrl === "string") {
-    urls.push(imageDataUrl);
-  }
-  if (urls.length === 0) {
-    return prompt;
-  }
-  return [
-    { type: "text", text: prompt },
-    ...urls.map((url) => ({ type: "image_url", image_url: { url } })),
-  ];
-};
-
 const extractChatText = (content) => {
   if (Array.isArray(content)) {
     return content
@@ -182,17 +153,32 @@ const extractChatText = (content) => {
   return "";
 };
 
+const buildMessages = (systemPrompt, prompt, imageDataUrl) => {
+  const messages = [];
+  if (systemPrompt && typeof systemPrompt === "string" && systemPrompt.trim()) {
+    messages.push({ role: "system", content: systemPrompt.trim() });
+  }
+  const userContent = imageDataUrl
+    ? [
+        { type: "text", text: prompt },
+        { type: "image_url", image_url: { url: imageDataUrl } },
+      ]
+    : prompt;
+  messages.push({ role: "user", content: userContent });
+  return messages;
+};
+
 const callAdaptionChat = async ({
   model = MODELS.fastVision,
   prompt,
+  systemPrompt = null,
   imageDataUrl = null,
-  imageDataUrls = null,
   reasoningEffort = "none",
   maxCompletionTokens = 4096,
   temperature = 0.2,
-  timeoutMs = 58000,
+  timeoutMs = 60000,
 }) => {
-  const userContent = buildUserContent(prompt, imageDataUrl, imageDataUrls);
+  const messages = buildMessages(systemPrompt, prompt, imageDataUrl);
 
   const runOnce = async (targetModel, effort, maxTokens) => {
     const controller = new AbortController();
@@ -201,7 +187,7 @@ const callAdaptionChat = async ({
     try {
       const payload = {
         model: targetModel,
-        messages: [{ role: "user", content: userContent }],
+        messages,
         max_completion_tokens: maxTokens,
         temperature,
       };
@@ -274,131 +260,11 @@ const callAdaptionChat = async ({
   return result;
 };
 
-const extractResponseTextAndCitations = (data) => {
-  const textParts = [];
-  if (typeof data?.output_text === "string" && data.output_text.trim()) {
-    textParts.push(data.output_text.trim());
-  }
-
-  const citationMap = new Map();
-  const addCitation = (title, url) => {
-    if (!url || typeof url !== "string") return;
-    if (!/^https?:\/\//i.test(url)) return;
-    if (!citationMap.has(url)) {
-      citationMap.set(url, {
-        title: typeof title === "string" && title.trim() ? title.trim() : url,
-        url,
-      });
-    }
-  };
-
-  if (Array.isArray(data?.output)) {
-    for (const item of data.output) {
-      if (item?.type === "web_search_call" && Array.isArray(item?.action?.sources)) {
-        for (const source of item.action.sources) {
-          addCitation(source?.title, source?.url);
-        }
-      }
-      if (item?.type === "web_search_call" && Array.isArray(item?.results)) {
-        for (const source of item.results) {
-          addCitation(source?.title, source?.url);
-        }
-      }
-      if (Array.isArray(item?.content)) {
-        for (const part of item.content) {
-          if (typeof part?.text === "string" && part.text.trim()) {
-            textParts.push(part.text.trim());
-          }
-          if (Array.isArray(part?.annotations)) {
-            for (const ann of part.annotations) {
-              if (ann?.type === "url_citation") {
-                addCitation(ann?.title, ann?.url);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return {
-    text: textParts.length > 0 ? textParts[0] : "",
-    citations: Array.from(citationMap.values()),
-  };
-};
-
-const callAdaptionResponses = async ({
-  model = MODELS.search,
-  instructions = "",
-  input,
-  tools = [{ type: "web_search", search_context_size: "medium" }],
-  maxToolCalls = 4,
-  maxOutputTokens = 6000,
-  temperature = 0.2,
-  timeoutMs = 75000,
-}) => {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const payload = {
-      model,
-      input,
-      tools,
-      max_tool_calls: maxToolCalls,
-      max_output_tokens: maxOutputTokens,
-      temperature,
-      store: false,
-    };
-
-    if (instructions) {
-      payload.instructions = instructions;
-    }
-
-    const response = await fetch(`${ADAPTION_BASE_URL}/responses`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${getApiKey()}`,
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-
-    const data = await response.json().catch(() => ({}));
-
-    if (!response.ok) {
-      const message =
-        data?.error?.message ||
-        data?.detail ||
-        `Adaption Responses API failed (${response.status})`;
-      console.error("Adaption Responses Error:", response.status, JSON.stringify(data));
-      throw new Error(message);
-    }
-
-    const { text, citations } = extractResponseTextAndCitations(data);
-    if (!text) {
-      throw new Error(`Adaption Responses returned empty text for ${data?.model || model}`);
-    }
-
-    return {
-      text,
-      citations,
-      modelUsed: data?.model || model,
-      usage: normalizeUsage(data?.usage),
-    };
-  } finally {
-    clearTimeout(timeoutId);
-  }
-};
-
 export {
   ADAPTION_BASE_URL,
   MODELS,
   callAdaptionChat,
-  callAdaptionResponses,
   parseModelJson,
-  fetchCloudinaryImageAsBuffer,
   fetchCloudinaryImageAsDataUrl,
   isAllowedCloudinaryUrl,
   normalizeUsage,

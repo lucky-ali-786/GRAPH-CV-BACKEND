@@ -7,10 +7,10 @@ const isProduction = process.env.NODE_ENV === "production";
 
 const doc = {
   info: {
-    title: "Graph CV API v2",
+    title: "Graph CV API",
     version: "2.0.0",
     description:
-      "Multi-agent resume intelligence API powered by Adaption AI, LangGraph, BullMQ, MongoDB, and Redis Pub/Sub SSE streaming",
+      "Decoupled profile-first career intelligence backend powered by Adaption AI, deterministic Regex ATS scoring, lazy cached LaTeX editing, LangGraph, BullMQ, MongoDB, and Redis Pub/Sub SSE streaming.",
   },
   host: isProduction ? "graphcv-api.onrender.com" : "localhost:3000",
   schemes: isProduction ? ["https"] : ["http"],
