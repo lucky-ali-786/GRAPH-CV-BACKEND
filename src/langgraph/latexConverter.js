@@ -1,6 +1,10 @@
 import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
 import { callAdaptionChat, MODELS } from "../utils/adaptionClient.js";
-import { sanitizeLatexOutput, validateLatexStructure } from "../utils/latexHelper.js";
+import {
+  JAKES_RESUME_PREAMBLE,
+  sanitizeLatexOutput,
+  validateLatexStructure,
+} from "../utils/latexHelper.js";
 import { runTrackedNode } from "../utils/usageMetrics.js";
 
 const LATEX_CONVERTER_NODES = [
@@ -24,19 +28,27 @@ const LatexConverterState = Annotation.Root({
 
 async function Image_To_Latex_Generator(state) {
   const ocrContext = state.extracted_text
-    ? `\n\nCACHED OCR TEXT FOR EXACT CONTENT REFERENCE:\n${state.extracted_text.slice(0, 7000)}`
+    ? `\n\nSECONDARY OCR TEXT REFERENCE (the attached resume image is the primary source of truth; trust the image for exact casing, punctuation, bolding, and layout):\n${state.extracted_text.slice(0, 7000)}`
     : "";
 
-  const prompt = `Convert the attached resume image into a clean, crisp, single-page pdflatex-compatible ATS LaTeX document.
+  const prompt = `Convert the attached resume image into a high-fidelity, single-page, pdflatex-compatible LaTeX document using the EXACT Jake's Resume preamble and macro structure below.
 
-STRICT REQUIREMENTS:
-1. Use \\documentclass[letterpaper,10pt]{article} and ONLY standard TeX Live packages: geometry, enumitem, hyperref, titlesec, tabularx, xcolor, lmodern.
-2. Do NOT use obscure custom .cls files, external image assets, glyphtounicode, fullpage, or fontawesome packages that can fail pdflatex compilation.
-3. Preserve all exact content from the resume image without inventing metrics, companies, or skills.
-4. Escape all special LaTeX characters properly (\\&, \\%, \\$, \\#, \\_, \\textasciitilde{}, \\textasciicircum{}).
-5. Use tight balanced margins (e.g. left=0.5in, right=0.5in, top=0.45in, bottom=0.45in) and clean spacing so the compiled PDF renders sharply on 1 page with zero raw LaTeX artifacts.
-6. Format clickable links safely using \\href{https://...}{display text}.
-7. Return ONLY raw LaTeX starting with \\documentclass and ending with \\end{document}. No markdown fences, no <think> text, and no commentary.${ocrContext}`;
+MANDATORY PREAMBLE & MACROS (copy verbatim, do NOT substitute sans-serif fonts, helvet, raleway, roboto, or custom classes):
+${JAKES_RESUME_PREAMBLE}
+
+STRICT VISUAL & VERBATIM FIDELITY RULES:
+1. Use Computer Modern Serif default body font (10pt) and NEVER add \\sfdefault, helvet, raleway, or roboto.
+2. Copy EVERY piece of text verbatim from the attached resume image. NEVER invent, alter, summarize, or drop bullets, numbers, dates, or school names. NEVER merge skills into coursework and NEVER inject any external profile skills.
+3. Preserve ALL inline \\textbf{...} bolding on technologies, frameworks, and quantified metrics (e.g., \\textbf{Next.js}, \\textbf{900+}, \\textbf{40\\%}, \\textbf{sub-100ms}) exactly as visible in the image.
+4. HEADER CONTACT LINE: Put the candidate name centered at the top (\\textbf{\\Huge \\scshape Full Name}), followed by a SINGLE centered line using \\footnotesize (or \\small) with compact \\quad spacing (avoid wide | dividers when there are 5+ links) so all contact links (phone, email, LinkedIn, GitHub, LeetCode, Codolio, portfolio) stay on ONE line without wrapping onto line 2. Use clickable \\href{...}{...} links and fontawesome5 icons where appropriate.
+5. SECTION ORDER & HEADINGS: Match the resume's exact sections using \\section{...} (classic small-caps with horizontal rule, e.g., \\section{Education}, \\section{Technical Skills}, \\section{Experience}, \\section{Projects}).
+6. EDUCATION: Wrap entries in \\resumeSubHeadingListStart ... \\resumeSubHeadingListEnd using \\resumeSubheading{School}{Dates}{Degree — inline CGPA/Percentage if present}{Location} so each entry stays strictly 2 lines (never push CGPA or percentage to a 3rd line).
+7. EXPERIENCE: Wrap entries in \\resumeSubHeadingListStart ... \\resumeSubHeadingListEnd using \\resumeSubheading{Role / Company}{Dates}{Subtitle}{Location}, and wrap bullets in \\resumeItemListStart ... \\resumeItemListEnd with \\resumeItem{...} so EVERY bullet displays a crisp • dot.
+8. PROJECTS: Wrap entries in \\resumeSubHeadingListStart ... \\resumeSubHeadingListEnd using \\resumeProjectHeading{\\textbf{Project Title} $|$ \\emph{Tech Stack}}{\\href{url}{\\textbf{GitHub}} $|$ \\href{url}{\\textbf{Live}}} so tech stack is italic and links are cleanly right-aligned on the same line. Wrap project bullets in \\resumeItemListStart ... \\resumeItemListEnd with \\resumeItem{...} so EVERY bullet displays a crisp • dot.
+9. TECHNICAL SKILLS: Keep Technical Skills unbulleted inside \\begin{itemize}[leftmargin=0.15in, label={}] \\small{\\item{ ... }} \\end{itemize} with bold category labels.
+10. Escape LaTeX special characters properly (\\&, \\%, \\$, \\#, \\_, \\textasciitilde{}, \\textasciicircum{}).
+11. Ensure strict 1-page fit matching the original resume's density.
+12. Output ONLY raw compilable LaTeX starting with \\documentclass and ending with \\end{document}. No markdown fences, no <think> reasoning, and no explanations.${ocrContext}`;
 
   const outcome = await runTrackedNode(
     state,
@@ -45,23 +57,23 @@ STRICT REQUIREMENTS:
     async () => {
       try {
         return await callAdaptionChat({
+          model: MODELS.fastVision,
+          prompt,
+          imageDataUrl: state.resume_image,
+          reasoningEffort: "none",
+          maxCompletionTokens: 6144,
+          temperature: 0.1,
+          timeoutMs: 90000,
+        });
+      } catch {
+        return callAdaptionChat({
           model: MODELS.deepVision,
           prompt,
           imageDataUrl: state.resume_image,
           reasoningEffort: "high",
           maxCompletionTokens: 8192,
-          temperature: 0.15,
+          temperature: 0.1,
           timeoutMs: 90000,
-        });
-      } catch {
-        return callAdaptionChat({
-          model: MODELS.fastVision,
-          prompt,
-          imageDataUrl: state.resume_image,
-          reasoningEffort: "none",
-          maxCompletionTokens: 8192,
-          temperature: 0.15,
-          timeoutMs: 75000,
         });
       }
     }
@@ -84,11 +96,17 @@ async function Latex_Sanitizer_And_Validator(state) {
     async () => {
       sanitized = sanitizeLatexOutput(state.raw_latex);
       validation = validateLatexStructure(sanitized);
-      if (!sanitized) {
-        throw new Error("Generated LaTeX output is empty");
+      if (
+        !sanitized ||
+        !sanitized.startsWith("\\documentclass") ||
+        !sanitized.endsWith("\\end{document}")
+      ) {
+        throw new Error(
+          "Generated LaTeX output is invalid (must start with \\documentclass and end with \\end{document})"
+        );
       }
       return {
-        modelUsed: "deterministic/latex-validator",
+        modelUsed: "deterministic/latex-sanitizer",
         usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       };
     }

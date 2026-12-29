@@ -1,7 +1,11 @@
 import crypto from "crypto";
 import mongoose from "mongoose";
 import { Resume } from "../models/resumes.model.js";
-import { Job } from "../models/jobs.models.js";
+import {
+  Job,
+  ACTIVE_JOB_STATUSES,
+  normalizeJobStatus,
+} from "../models/jobs.models.js";
 import { User } from "../models/users.model.js";
 import { mainqueue } from "../bullmq/producer.js";
 import {
@@ -15,7 +19,7 @@ import { ApiError } from "../utils/apierror.js";
 import { Apiresponse } from "../utils/Apiresponse.js";
 
 const DEFAULT_COMPILER_URL = "https://latex.ytotech.com/builds/sync";
-const COMPILER_TIMEOUT_MS = 25000;
+const COMPILER_TIMEOUT_MS = 35000;
 const MAX_LATEX_LENGTH = 200000;
 
 const sanitizeDownloadFilename = (rawName = "resume") => {
@@ -119,7 +123,7 @@ const runRemotePdfCompile = async (latexToCompile, filenameBase, res) => {
       message: isTimeout
         ? "PDF compilation timed out. Please try again."
         : "Unable to reach PDF compiler service.",
-      errorLog: isTimeout ? "Remote pdflatex compiler timed out after 25s." : err?.message || "",
+      errorLog: isTimeout ? "Remote pdflatex compiler timed out after 35s." : err?.message || "",
     });
   } finally {
     clearTimeout(timeout);
@@ -132,6 +136,11 @@ const importLatex = asynchandler(async (req, res) => {
     throw new ApiError(400, "Invalid resumeId");
   }
 
+  const force =
+    req.body?.force === true ||
+    req.body?.force === "true" ||
+    req.query?.force === "true";
+
   const [resume, userDoc] = await Promise.all([
     Resume.findOne({ _id: resumeId, user: req.user._id }).lean(),
     User.findById(req.user._id).select("skills").lean(),
@@ -141,7 +150,7 @@ const importLatex = asynchandler(async (req, res) => {
     throw new ApiError(404, "Resume not found");
   }
 
-  if (resume.latexStatus === "READY" && resume.latexCode) {
+  if (!force && resume.latexStatus === "READY" && resume.latexCode) {
     return res.status(200).json(
       new Apiresponse(
         200,
@@ -167,48 +176,54 @@ const importLatex = asynchandler(async (req, res) => {
       user: req.user._id,
       resume: resume._id,
       type: "latex-convert",
-      status: { $in: ["WAITING", "ACTIVE"] },
+      status: { $in: ACTIVE_JOB_STATUSES },
     })
       .sort({ createdAt: -1 })
       .lean();
 
-    return res.status(202).json(
-      new Apiresponse(
-        202,
-        {
-          jobId: activeJob?.jobId || null,
-          resumeId: resume._id,
-          type: "latex-convert",
-          status: activeJob?.status === "ACTIVE" ? "processing" : "queued",
-          latexStatus: "GENERATING",
-          cached: false,
-        },
-        "LaTeX conversion is already in progress"
-      )
-    );
+    if (activeJob || !force) {
+      return res.status(202).json(
+        new Apiresponse(
+          202,
+          {
+            jobId: activeJob?.jobId || null,
+            resumeId: resume._id,
+            type: "latex-convert",
+            status: activeJob ? normalizeJobStatus(activeJob.status) : "queued",
+            latexStatus: "GENERATING",
+            cached: false,
+            forced: force,
+          },
+          "LaTeX conversion is already in progress"
+        )
+      );
+    }
   }
 
-  const claimed = await Resume.findOneAndUpdate(
-    {
-      _id: resumeId,
-      user: req.user._id,
-      latexStatus: { $in: ["NOT_GENERATED", "FAILED"] },
+  const claimFilter = force
+    ? { _id: resumeId, user: req.user._id }
+    : {
+        _id: resumeId,
+        user: req.user._id,
+        latexStatus: { $in: ["NOT_GENERATED", "FAILED"] },
+      };
+
+  const claimUpdate = {
+    $set: {
+      latexStatus: "GENERATING",
+      latexError: "",
+      ...(force ? { latexCode: "", latexUpdatedAt: null } : {}),
     },
-    {
-      $set: {
-        latexStatus: "GENERATING",
-        latexError: "",
-      },
-    },
-    { new: true }
-  );
+  };
+
+  const claimed = await Resume.findOneAndUpdate(claimFilter, claimUpdate, { new: true });
 
   if (!claimed) {
     const activeJob = await Job.findOne({
       user: req.user._id,
       resume: resume._id,
       type: "latex-convert",
-      status: { $in: ["WAITING", "ACTIVE"] },
+      status: { $in: ACTIVE_JOB_STATUSES },
     })
       .sort({ createdAt: -1 })
       .lean();
@@ -220,9 +235,10 @@ const importLatex = asynchandler(async (req, res) => {
           jobId: activeJob?.jobId || null,
           resumeId: resume._id,
           type: "latex-convert",
-          status: activeJob?.status === "ACTIVE" ? "processing" : "queued",
+          status: activeJob ? normalizeJobStatus(activeJob.status) : "queued",
           latexStatus: "GENERATING",
           cached: false,
+          forced: force,
         },
         "LaTeX conversion is already in progress"
       )
@@ -235,7 +251,10 @@ const importLatex = asynchandler(async (req, res) => {
     jobId: jobUuid,
     resume: claimed._id,
     type: "latex-convert",
-    status: "WAITING",
+    status: "queued",
+    progress: 0,
+    stage: "queued",
+    error: null,
     resumeLinkUsed: claimed.imageUrl,
     inputMeta: {
       resumeName: claimed.name,
@@ -256,16 +275,20 @@ const importLatex = asynchandler(async (req, res) => {
       { jobId: dbJob.jobId }
     );
   } catch (err) {
+    const errorMessage = err?.message || "Failed to enqueue LaTeX conversion";
     await Resume.findByIdAndUpdate(claimed._id, {
       $set: {
         latexStatus: "FAILED",
-        latexError: err?.message || "Failed to enqueue LaTeX conversion",
+        latexError: errorMessage,
       },
     });
     await Job.findByIdAndUpdate(dbJob._id, {
       $set: {
-        status: "FAILED",
-        result: { error: err?.message || "Failed to enqueue LaTeX conversion" },
+        status: "failed",
+        stage: "failed",
+        error: errorMessage,
+        completedAt: new Date(),
+        result: { error: errorMessage },
       },
     });
     throw err;
@@ -281,8 +304,11 @@ const importLatex = asynchandler(async (req, res) => {
         status: "queued",
         latexStatus: "GENERATING",
         cached: false,
+        forced: force,
       },
-      "One-time LaTeX conversion queued"
+      force
+        ? "Fresh LaTeX re-conversion queued"
+        : "One-time LaTeX conversion queued"
     )
   );
 });

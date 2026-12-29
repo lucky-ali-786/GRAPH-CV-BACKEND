@@ -1,6 +1,9 @@
 const ADAPTION_BASE_URL = "https://api.prod.adaptionlabs.ai/api/v1";
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const IMAGE_FETCH_TIMEOUT_MS = 15000;
+const DEFAULT_AI_TIMEOUT_MS = 90000;
+const ENHANCER_TIMEOUT_MS = 120000;
+const DEFAULT_REPAIR_TIMEOUT_MS = 60000;
 const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 const MODELS = {
@@ -63,12 +66,20 @@ const isAllowedCloudinaryUrl = (rawUrl) => {
   return host === "cloudinary.com" || host.endsWith(".cloudinary.com");
 };
 
+const isAbortError = (err) => {
+  if (!err) return false;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  const msg = String(err.message || "").toLowerCase();
+  return msg.includes("this operation was aborted") || msg.includes("aborted");
+};
+
 const fetchCloudinaryImageAsDataUrl = async (imageUrl) => {
   if (!isAllowedCloudinaryUrl(imageUrl)) {
     throw new Error("Invalid image URL: only HTTPS Cloudinary URLs are permitted");
   }
 
   const controller = new AbortController();
+  const startedAt = Date.now();
   const timeoutId = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
 
   try {
@@ -123,6 +134,12 @@ const fetchCloudinaryImageAsDataUrl = async (imageUrl) => {
     }
 
     return `data:${mimeType};base64,${Buffer.concat(chunks, totalBytes).toString("base64")}`;
+  } catch (err) {
+    if (isAbortError(err)) {
+      const elapsedMs = Date.now() - startedAt;
+      throw new Error(`Image fetch timed out after ${elapsedMs}ms`);
+    }
+    throw err;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -377,14 +394,16 @@ const callAdaptionChat = async ({
   reasoningEffort = "none",
   maxCompletionTokens = 4096,
   temperature = 0.2,
-  timeoutMs = 60000,
+  timeoutMs = DEFAULT_AI_TIMEOUT_MS,
   responseFormat = null,
+  stage = "llm-call",
 }) => {
   const messages = buildMessages(systemPrompt, prompt, imageDataUrl);
 
-  const runOnce = async (targetModel, effort, maxTokens, formatOption) => {
+  const runOnce = async (targetModel, effort, maxTokens, formatOption, activeTimeoutMs) => {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const startedAt = Date.now();
+    const timeoutId = setTimeout(() => controller.abort(), activeTimeoutMs);
 
     try {
       const payload = {
@@ -415,13 +434,13 @@ const callAdaptionChat = async ({
 
       if (!response.ok) {
         if (formatOption && isUnsupportedResponseFormatError(response.status, data)) {
-          return runOnce(targetModel, effort, maxTokens, null);
+          return runOnce(targetModel, effort, maxTokens, null, activeTimeoutMs);
         }
         const message =
           data?.error?.message ||
           data?.detail ||
           `Adaption API failed (${response.status})`;
-        console.error("Adaption Chat Error:", response.status, JSON.stringify(data));
+        console.error(`Adaption Chat Error [${stage}/${targetModel}]:`, response.status, JSON.stringify(data));
         throw new Error(message);
       }
 
@@ -434,17 +453,34 @@ const callAdaptionChat = async ({
         modelUsed: data?.model || targetModel,
         usage: normalizeUsage(data?.usage),
       };
+    } catch (err) {
+      if (isAbortError(err)) {
+        const elapsedMs = Date.now() - startedAt;
+        const timeoutErr = new Error(
+          `AI node [${stage}] using model [${targetModel}] timed out after ${elapsedMs}ms (limit ${activeTimeoutMs}ms)`
+        );
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      throw err;
     } finally {
       clearTimeout(timeoutId);
     }
   };
 
-  let result = await runOnce(model, reasoningEffort, maxCompletionTokens, responseFormat);
+  let result = await runOnce(
+    model,
+    reasoningEffort,
+    maxCompletionTokens,
+    responseFormat,
+    timeoutMs
+  );
 
   if (!result.text) {
     console.error(
       "Adaption Primary Empty:",
       JSON.stringify({
+        stage,
         model,
         finishReason: result.finishReason,
         usage: result.usage,
@@ -457,13 +493,14 @@ const callAdaptionChat = async ({
     result = await runOnce(
       fallbackModel,
       "none",
-      Math.max(maxCompletionTokens, 4096),
-      responseFormat
+      maxCompletionTokens,
+      responseFormat,
+      timeoutMs
     );
   }
 
   if (!result.text) {
-    throw new Error(`Adaption returned an empty response for ${result.modelUsed}`);
+    throw new Error(`Adaption returned an empty response for [${stage}] (${result.modelUsed})`);
   }
 
   return result;
@@ -471,6 +508,7 @@ const callAdaptionChat = async ({
 
 const callAdaptionJson = async ({
   label = "json-step",
+  stage = null,
   model = MODELS.synthesizer,
   prompt,
   systemPrompt = STRICT_JSON_SYSTEM_PROMPT,
@@ -478,11 +516,12 @@ const callAdaptionJson = async ({
   reasoningEffort = "none",
   maxCompletionTokens = 4096,
   temperature = 0.2,
-  timeoutMs = 60000,
+  timeoutMs = DEFAULT_AI_TIMEOUT_MS,
+  repairTimeoutMs = DEFAULT_REPAIR_TIMEOUT_MS,
   schemaHint = "",
   expectArray = false,
 }) => {
-  const effectiveMaxTokens = Math.max(4096, maxCompletionTokens);
+  const effectiveStage = stage || label;
   const responseFormat = expectArray ? null : { type: "json_object" };
 
   const primary = await callAdaptionChat({
@@ -491,10 +530,11 @@ const callAdaptionJson = async ({
     systemPrompt: systemPrompt || STRICT_JSON_SYSTEM_PROMPT,
     imageDataUrl,
     reasoningEffort,
-    maxCompletionTokens: effectiveMaxTokens,
+    maxCompletionTokens,
     temperature,
     timeoutMs,
     responseFormat,
+    stage: effectiveStage,
   });
 
   const primaryParsed = parseLLMJson(primary.text, { expectArray });
@@ -511,16 +551,16 @@ Do NOT drop meaningful content. Do NOT include markdown fences, commentary, or <
 BROKEN OUTPUT:
 ${primary.text.slice(0, 14000)}`;
 
-  const repairModel = MODELS.synthesizer;
   const repair = await callAdaptionChat({
-    model: repairModel,
+    model: MODELS.synthesizer,
     prompt: repairPrompt,
     systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
     reasoningEffort: "none",
-    maxCompletionTokens: Math.max(effectiveMaxTokens, 6144),
+    maxCompletionTokens: Math.max(maxCompletionTokens, 4096),
     temperature: 0.1,
-    timeoutMs: 60000,
+    timeoutMs: repairTimeoutMs,
     responseFormat: expectArray ? null : { type: "json_object" },
+    stage: `${effectiveStage}:json-repair`,
   });
 
   const repairParsed = parseLLMJson(repair.text, { expectArray });
@@ -542,6 +582,9 @@ ${primary.text.slice(0, 14000)}`;
 export {
   ADAPTION_BASE_URL,
   MODELS,
+  DEFAULT_AI_TIMEOUT_MS,
+  ENHANCER_TIMEOUT_MS,
+  DEFAULT_REPAIR_TIMEOUT_MS,
   STRICT_JSON_SYSTEM_PROMPT,
   callAdaptionChat,
   callAdaptionJson,

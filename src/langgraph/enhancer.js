@@ -3,6 +3,8 @@ import {
   callAdaptionChat,
   callAdaptionJson,
   MODELS,
+  ENHANCER_TIMEOUT_MS,
+  DEFAULT_REPAIR_TIMEOUT_MS,
   STRICT_JSON_SYSTEM_PROMPT,
 } from "../utils/adaptionClient.js";
 import { evaluateResumeWithRegex } from "../utils/regexAtsEngine.js";
@@ -93,19 +95,23 @@ const NormalEnhancerState = Annotation.Root({
 });
 
 async function Experience_Enhancer(state) {
-  const prompt = `Rewrite the Work Experience/Internship bullets on this resume image using the XYZ formula, strong action verbs, bolded tech keywords, and explicit [X%] / [N ms] placeholders where metrics are missing. Do NOT invent skills or numbers. For each bullet give ORIGINAL, REWRITTEN, LATEX_ITEM, and REASON.`;
+  const prompt = `Return concise JSON only (no prose, no <think>). Max 3-5 Work Experience/Internship bullet upgrades using XYZ formula, strong verbs, bolded tech, and [X%]/[N ms] placeholders where metrics are missing. Do NOT invent skills or numbers.
+Schema: {"bullets":[{"original":"","rewritten":"","latex_item":"\\\\resumeItem{...}","reason":""}]}`;
   const outcome = await runTrackedNode(
     state,
     "Experience_Enhancer",
     "Upgrading Experience Bullets",
     () =>
       callAdaptionChat({
+        stage: "experience-enhancer",
         model: MODELS.fastVision,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         imageDataUrl: state.resume_image,
         reasoningEffort: "none",
-        maxCompletionTokens: 4096,
-        temperature: 0.25,
+        maxCompletionTokens: 2560,
+        temperature: 0.2,
+        timeoutMs: ENHANCER_TIMEOUT_MS,
       })
   );
   return {
@@ -115,19 +121,23 @@ async function Experience_Enhancer(state) {
 }
 
 async function Projects_Enhancer(state) {
-  const prompt = `Rewrite the Personal Projects bullets on this resume image to emphasize architecture, reliability, and measurable impact using explicit [X%] / [N ms] placeholders where metrics are missing. Do NOT invent skills or numbers. For each bullet give ORIGINAL, REWRITTEN, LATEX_ITEM, and REASON.`;
+  const prompt = `Return concise JSON only (no prose, no <think>). Max 3-5 Personal Project bullet upgrades emphasizing architecture, reliability, and [X%]/[N ms] placeholders where metrics are missing. Do NOT invent skills or numbers.
+Schema: {"bullets":[{"original":"","rewritten":"","latex_item":"\\\\resumeItem{...}","reason":""}]}`;
   const outcome = await runTrackedNode(
     state,
     "Projects_Enhancer",
     "Upgrading Project Bullets",
     () =>
       callAdaptionChat({
+        stage: "projects-enhancer",
         model: MODELS.fastVision,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         imageDataUrl: state.resume_image,
         reasoningEffort: "none",
-        maxCompletionTokens: 4096,
-        temperature: 0.25,
+        maxCompletionTokens: 2560,
+        temperature: 0.2,
+        timeoutMs: ENHANCER_TIMEOUT_MS,
       })
   );
   return {
@@ -137,19 +147,23 @@ async function Projects_Enhancer(state) {
 }
 
 async function Achievements_Enhancer(state) {
-  const prompt = `Rewrite the Achievements, Certifications, and Extracurriculars on this resume image to clarify scope, ranking, and engineering relevance without inventing facts. For each item give ORIGINAL, REWRITTEN, LATEX_ITEM, and REASON.`;
+  const prompt = `Return concise JSON only (no prose, no <think>). Max 3-5 Achievements/Certifications/Extracurricular upgrades clarifying scope and engineering relevance without inventing facts.
+Schema: {"bullets":[{"original":"","rewritten":"","latex_item":"\\\\resumeItem{...}","reason":""}]}`;
   const outcome = await runTrackedNode(
     state,
     "Achievements_Enhancer",
     "Upgrading Achievements",
     () =>
       callAdaptionChat({
+        stage: "achievements-enhancer",
         model: MODELS.fastVision,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         imageDataUrl: state.resume_image,
         reasoningEffort: "none",
-        maxCompletionTokens: 4096,
-        temperature: 0.25,
+        maxCompletionTokens: 2048,
+        temperature: 0.2,
+        timeoutMs: ENHANCER_TIMEOUT_MS,
       })
   );
   return {
@@ -159,8 +173,7 @@ async function Achievements_Enhancer(state) {
 }
 
 async function Normal_Synthesizer(state) {
-  const prompt = `Synthesize these resume enhancement notes into strict JSON matching the schema below.
-Keep every bullet concise and ensure all double quotes and backslashes inside strings are properly escaped.
+  const prompt = `Synthesize these notes into concise strict JSON (no prose, no <think>, max 3-5 items per section, short reasons, properly escaped quotes/backslashes).
 
 ${state.enhancements.join("\n\n---\n\n")}
 
@@ -174,12 +187,15 @@ ${NORMAL_SCHEMA_HINT}`;
     () =>
       callAdaptionJson({
         label: "Normal enhancer synthesizer",
+        stage: "normal-synthesizer",
         model: MODELS.synthesizer,
         systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         reasoningEffort: "none",
-        maxCompletionTokens: 6144,
+        maxCompletionTokens: 4096,
         temperature: 0.2,
+        timeoutMs: ENHANCER_TIMEOUT_MS,
+        repairTimeoutMs: DEFAULT_REPAIR_TIMEOUT_MS,
         schemaHint: NORMAL_SCHEMA_HINT,
       })
   );
@@ -197,11 +213,8 @@ const normalEnhancerApp = new StateGraph(NormalEnhancerState)
   .addNode("Normal_Synthesizer", Normal_Synthesizer)
   .addEdge(START, "Experience_Enhancer")
   .addEdge(START, "Projects_Enhancer")
-  .addEdge(START, "Achievements_Enhancer")
-  .addEdge(
-    ["Experience_Enhancer", "Projects_Enhancer", "Achievements_Enhancer"],
-    "Normal_Synthesizer"
-  )
+  .addEdge(["Experience_Enhancer", "Projects_Enhancer"], "Achievements_Enhancer")
+  .addEdge("Achievements_Enhancer", "Normal_Synthesizer")
   .addEdge("Normal_Synthesizer", END)
   .compile();
 
@@ -258,13 +271,16 @@ async function JD_Extract_And_Regex_Gap_Check(state) {
 
       const jdMeta = await callAdaptionJson({
         label: "JD enhancer requirement extractor",
+        stage: "jd-gap-extractor",
         model: MODELS.fastVision,
         systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
-        prompt: `Extract structured JD requirements from this image.\n\nSCHEMA:\n${jdSchema}`,
+        prompt: `Extract concise structured JD requirements from this image (no prose, no <think>).\n\nSCHEMA:\n${jdSchema}`,
         imageDataUrl: state.jd_image,
         reasoningEffort: "none",
-        maxCompletionTokens: 4096,
+        maxCompletionTokens: 2560,
         temperature: 0.1,
+        timeoutMs: ENHANCER_TIMEOUT_MS,
+        repairTimeoutMs: DEFAULT_REPAIR_TIMEOUT_MS,
         schemaHint: jdSchema,
       });
 
@@ -316,24 +332,16 @@ async function JD_Extract_And_Regex_Gap_Check(state) {
 }
 
 async function JD_Tailored_Strategist(state) {
-  const prompt = `You are a Principal Technical Career Strategist tailoring this resume image for the target JD.
-STRICT GROUNDING: Never fabricate experience or metrics. Use [X%] / [N ms] placeholders where metrics are missing.
-Skills with in_user_profile=true are verified on the candidate's Profile and SHOULD be marked for addition into the LaTeX Skills section.
-Skills with in_user_profile=false MUST go into true_skill_gaps unless clearly demonstrated in the resume text itself.
+  const prompt = `Return concise JSON only (no verbose prose, no <think>). Tailor this resume for the JD without fabricating experience or metrics (use [X%]/[N ms] placeholders).
+Skills with in_user_profile=true belong in marked_skills_to_add; skills with in_user_profile=false belong in true_skill_gaps unless shown in the resume. Max 3-5 bullet upgrades per section, short reasons.
 
 ROLE: ${state.jd_requirements?.role_title || ""}
-CURRENT REGEX SCORE: ${state.regex_result?.overall_score ?? 0}
-GAP CROSS-REFERENCE AGAINST PROFILE:
-${JSON.stringify(state.gap_cross_ref)}
+CURRENT SCORE: ${state.regex_result?.overall_score ?? 0}
+GAP CHECK: ${JSON.stringify(state.gap_cross_ref)}
+RESUME SECTIONS: ${JSON.stringify(state.resume_sections || {}).slice(0, 5000)}
 
-RESUME SECTIONS:
-${JSON.stringify(state.resume_sections || {}).slice(0, 6000)}
-
-Produce:
-1. Exact marked_skills_to_add (with category, priority, in_user_profile, recommended_action: "add_to_latex", reason)
-2. Honest true_skill_gaps (not verified in profile or resume)
-3. Tailored Experience, Projects, and Achievements bullet rewrites with matched_jd_keywords and LaTeX \\resumeItem{...} snippets
-4. Realistic projected_ats_score_after_edits (0-100)`;
+SCHEMA:
+${JD_SCHEMA_HINT}`;
 
   const outcome = await runTrackedNode(
     state,
@@ -341,12 +349,15 @@ Produce:
     "Planning Tailored Rewrites",
     () =>
       callAdaptionChat({
+        stage: "jd-tailored-strategist",
         model: MODELS.deepVision,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         imageDataUrl: state.resume_image,
-        reasoningEffort: "high",
-        maxCompletionTokens: 8192,
-        temperature: 0.25,
+        reasoningEffort: "none",
+        maxCompletionTokens: 3072,
+        temperature: 0.2,
+        timeoutMs: ENHANCER_TIMEOUT_MS,
       })
   );
 
@@ -358,14 +369,11 @@ Produce:
 
 async function JD_Enhancer_Synthesizer(state) {
   const currentScore = Number(state.regex_result?.overall_score) || 0;
-  const prompt = `Synthesize the following JD-tailored resume strategy into strict JSON matching the schema below.
-Ensure every double quote and backslash inside strings is properly escaped.
+  const prompt = `Convert this JD-tailored strategy into concise strict JSON (no prose, no <think>, max 3-5 items per section, short reasons, properly escaped quotes/backslashes).
 
 ROLE: ${state.jd_requirements?.role_title || ""}
 CURRENT REGEX ATS SCORE: ${currentScore}
-GAP CROSS-REFERENCE:
-${JSON.stringify(state.gap_cross_ref)}
-
+GAP CROSS-REFERENCE: ${JSON.stringify(state.gap_cross_ref)}
 STRATEGY:
 ${state.strategy_text}
 
@@ -379,12 +387,15 @@ ${JD_SCHEMA_HINT}`;
     () =>
       callAdaptionJson({
         label: "JD enhancer synthesizer",
+        stage: "jd-synthesizer",
         model: MODELS.synthesizer,
         systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         reasoningEffort: "none",
-        maxCompletionTokens: 6144,
+        maxCompletionTokens: 4096,
         temperature: 0.2,
+        timeoutMs: ENHANCER_TIMEOUT_MS,
+        repairTimeoutMs: DEFAULT_REPAIR_TIMEOUT_MS,
         schemaHint: JD_SCHEMA_HINT,
       })
   );

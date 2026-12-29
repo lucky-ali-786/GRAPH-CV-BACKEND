@@ -12,7 +12,11 @@ import {
   VerifyJwt,
   sendTokenExpiredResponse,
 } from "./middlewares/user_authorization.js";
-import { getActiveJobs } from "./controllers/uploads.controller.js";
+import {
+  getActiveJobs,
+  getJobById,
+  streamJobProgress,
+} from "./controllers/uploads.controller.js";
 
 const require = createRequire(import.meta.url);
 const swaggerUi = require("swagger-ui-express");
@@ -62,6 +66,8 @@ app.get("/health", (req, res) => {
 });
 
 app.get("/api/v1/jobs/active", VerifyJwt, getActiveJobs);
+app.get("/api/v1/jobs/:jobId/stream", VerifyJwt, streamJobProgress);
+app.get("/api/v1/jobs/:jobId", VerifyJwt, getJobById);
 app.use("/api/v1/users", usersRouter);
 app.use("/api/v1/resumes", resumesRouter);
 app.use("/api/v1/latex", latexRouter);

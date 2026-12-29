@@ -1,7 +1,11 @@
 import crypto from "crypto";
 import mongoose from "mongoose";
 import { Resume } from "../models/resumes.model.js";
-import { Job } from "../models/jobs.models.js";
+import {
+  Job,
+  ACTIVE_JOB_STATUSES,
+  normalizeJobStatus,
+} from "../models/jobs.models.js";
 import { mainqueue } from "../bullmq/producer.js";
 import {
   uploadFileOnCloudinary,
@@ -32,7 +36,10 @@ const enqueueSkillExtractJob = async ({ userId, resume }) => {
     jobId: jobUuid,
     resume: resume._id,
     type: "resume-skill-extract",
-    status: "WAITING",
+    status: "queued",
+    progress: 0,
+    stage: "queued",
+    error: null,
     resumeLinkUsed: resume.imageUrl,
     inputMeta: {
       resumeName: resume.name,
@@ -53,10 +60,14 @@ const enqueueSkillExtractJob = async ({ userId, resume }) => {
       { jobId: dbJob.jobId }
     );
   } catch (err) {
+    const errorMessage = err?.message || "Failed to enqueue skill extraction job";
     await Job.findByIdAndUpdate(dbJob._id, {
       $set: {
-        status: "FAILED",
-        result: { error: err?.message || "Failed to enqueue skill extraction job" },
+        status: "failed",
+        stage: "failed",
+        error: errorMessage,
+        completedAt: new Date(),
+        result: { error: errorMessage },
       },
     });
     await Resume.findByIdAndUpdate(resume._id, {
@@ -247,7 +258,7 @@ const reExtractSkills = asynchandler(async (req, res) => {
       user: req.user._id,
       resume: resume._id,
       type: "resume-skill-extract",
-      status: { $in: ["WAITING", "ACTIVE"] },
+      status: { $in: ACTIVE_JOB_STATUSES },
     }).sort({ createdAt: -1 });
     if (activeJob) {
       return res.status(202).json(
@@ -257,7 +268,7 @@ const reExtractSkills = asynchandler(async (req, res) => {
             jobId: activeJob.jobId,
             resumeId: resume._id,
             type: activeJob.type,
-            status: activeJob.status === "ACTIVE" ? "processing" : "queued",
+            status: normalizeJobStatus(activeJob.status),
             resume,
           },
           "Skill extraction is already in progress"

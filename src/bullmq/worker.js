@@ -11,6 +11,7 @@ import { User, mergeUserSkills } from "../models/users.model.js";
 import { fetchCloudinaryImageAsDataUrl } from "../utils/adaptionClient.js";
 import {
   emitJobProgress,
+  publishJobEvent,
   closeProgressPublisher,
 } from "../utils/progressEmitter.js";
 import { aggregateMetrics } from "../utils/usageMetrics.js";
@@ -37,56 +38,84 @@ const resolveJobIds = (bullJob) => ({
   jobId: String(bullJob?.data?.jobId || bullJob?.id),
 });
 
+const updateJobRecord = async (bullJob, updateSet) => {
+  const primaryFilter = findJobFilter(bullJob);
+  const { jobId } = resolveJobIds(bullJob);
+  let updated = await Job.findOneAndUpdate(
+    primaryFilter,
+    { $set: updateSet },
+    { new: true }
+  );
+  if (!updated && primaryFilter._id) {
+    updated = await Job.findOneAndUpdate(
+      { jobId },
+      { $set: updateSet },
+      { new: true }
+    );
+  }
+  return updated;
+};
+
 const createProgressCallback = (bullJob) => {
   const { dbJobId, jobId } = resolveJobIds(bullJob);
-  return (payload) => emitJobProgress(dbJobId, jobId, payload);
+  return (payload) =>
+    emitJobProgress(dbJobId, jobId, {
+      ...payload,
+      type: payload?.type || bullJob.name,
+    });
 };
 
 const markJobActive = async (bullJob, fields = {}) => {
-  const filter = findJobFilter(bullJob);
-  const { dbJobId, jobId } = resolveJobIds(bullJob);
+  const { jobId } = resolveJobIds(bullJob);
 
-  await Job.findOneAndUpdate(
-    filter,
-    {
-      $set: {
-        ...fields,
-        status: "ACTIVE",
-        retryCount: bullJob?.attemptsMade || 0,
-      },
-    },
-    { new: true }
-  );
+  const updated = await updateJobRecord(bullJob, {
+    ...fields,
+    status: "processing",
+    progress: 5,
+    stage: "processing",
+    error: null,
+    retryCount: bullJob?.attemptsMade || 0,
+  });
 
-  await emitJobProgress(dbJobId, jobId, {
+  await publishJobEvent(jobId, {
     event: "job_started",
-    overallStatus: "ACTIVE",
+    type: updated?.type || bullJob.name,
+    status: "processing",
+    progress: 5,
+    stage: "processing",
   });
 };
 
 const finalizeJob = async (bullJob, result, usageLogs, startedAt, extraFields = {}) => {
-  const filter = findJobFilter(bullJob);
-  const { dbJobId, jobId } = resolveJobIds(bullJob);
+  const { jobId } = resolveJobIds(bullJob);
   const metrics = aggregateMetrics(usageLogs, startedAt);
+  const completedAt = new Date();
 
-  await Job.findOneAndUpdate(
-    filter,
-    {
-      $set: {
-        ...extraFields,
-        status: "COMPLETED",
-        result,
-        metrics,
-      },
-    },
-    { new: true }
-  );
+  const updated = await updateJobRecord(bullJob, {
+    ...extraFields,
+    status: "completed",
+    progress: 100,
+    stage: "completed",
+    result,
+    error: null,
+    metrics,
+    completedAt,
+  });
 
-  await emitJobProgress(dbJobId, jobId, {
+  if (!updated) {
+    console.error(`Failed to locate Job document for ${jobId} (${bullJob?.name}) on completion`);
+  }
+
+  await publishJobEvent(jobId, {
     event: "job_completed",
-    overallStatus: "COMPLETED",
+    type: updated?.type || bullJob.name,
+    status: "completed",
+    progress: 100,
+    stage: "completed",
     metrics,
     result,
+    error: null,
+    completedAt: completedAt.toISOString(),
   });
 
   return result;
@@ -114,8 +143,7 @@ const markResumeStatusOnFailure = async (bullJob, errorMessage) => {
 };
 
 const handleJobFailure = async (bullJob, err) => {
-  const { dbJobId, jobId } = resolveJobIds(bullJob);
-  const filter = findJobFilter(bullJob);
+  const { jobId } = resolveJobIds(bullJob);
   const maxAttempts = bullJob?.opts?.attempts || 1;
   const attemptsMade = bullJob?.attemptsMade || 1;
   const isFinalFailure = attemptsMade >= maxAttempts;
@@ -128,32 +156,52 @@ const handleJobFailure = async (bullJob, err) => {
 
   if (!isFinalFailure) {
     try {
-      await Job.findOneAndUpdate(filter, {
-        $set: {
-          status: "ACTIVE",
-          retryCount: attemptsMade,
-        },
+      const updated = await updateJobRecord(bullJob, {
+        status: "processing",
+        stage: "retrying",
+        retryCount: attemptsMade,
+      });
+      await publishJobEvent(jobId, {
+        event: "job_retrying",
+        type: updated?.type || bullJob?.name,
+        status: "processing",
+        stage: "retrying",
+        message: "Taking a moment longer — retrying step...",
       });
     } catch (dbErr) {
-      console.error("Failed to record retry count:", dbErr.message);
+      console.error("Failed to record retry state:", dbErr.message);
     }
     return;
   }
 
   try {
-    const failureResult = { error: errorMessage };
-    await Job.findOneAndUpdate(filter, {
-      $set: {
-        status: "FAILED",
-        retryCount: attemptsMade,
-        result: failureResult,
-      },
-    });
-    await markResumeStatusOnFailure(bullJob, errorMessage);
-    await emitJobProgress(dbJobId, jobId, {
-      event: "job_failed",
-      overallStatus: "FAILED",
+    const isTimeoutFailure =
+      Boolean(err?.isTimeout) ||
+      /timed out|aborted/i.test(errorMessage);
+    const publicErrorMessage =
+      isTimeoutFailure && bullJob?.name === "ats-enhancement"
+        ? "Enhancement timed out. Please try again."
+        : errorMessage;
+    const failureResult = { error: publicErrorMessage };
+    const completedAt = new Date();
+    const updated = await updateJobRecord(bullJob, {
+      status: "failed",
+      stage: "failed",
+      error: publicErrorMessage,
+      retryCount: attemptsMade,
       result: failureResult,
+      completedAt,
+    });
+    await markResumeStatusOnFailure(bullJob, publicErrorMessage);
+    await publishJobEvent(jobId, {
+      event: "job_failed",
+      type: updated?.type || bullJob?.name,
+      status: "failed",
+      stage: "failed",
+      error: publicErrorMessage,
+      message: publicErrorMessage,
+      result: failureResult,
+      completedAt: completedAt.toISOString(),
     });
   } catch (dbErr) {
     console.error("Failed to finalize job failure:", dbErr.message);
@@ -477,7 +525,8 @@ const startWorkerService = async () => {
   const worker = isRedisConfigured()
     ? new Worker("roast-queue", processJobInline, {
         connection,
-        lockDuration: 150000,
+        lockDuration: 180000,
+        stalledInterval: 60000,
         concurrency: 3,
       })
     : null;
@@ -526,8 +575,8 @@ const startWorkerService = async () => {
     }
   };
 
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 };
 
 const isDirectRun =

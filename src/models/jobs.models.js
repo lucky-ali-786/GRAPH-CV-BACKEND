@@ -52,8 +52,26 @@ const JobSchema = new Schema(
     },
     status: {
       type: String,
-      enum: ["WAITING", "ACTIVE", "COMPLETED", "FAILED"],
-      default: "WAITING",
+      enum: ["queued", "processing", "completed", "failed"],
+      default: "queued",
+    },
+    progress: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 100,
+    },
+    stage: {
+      type: String,
+      default: "queued",
+    },
+    error: {
+      type: String,
+      default: null,
+    },
+    completedAt: {
+      type: Date,
+      default: null,
     },
     resumeLinkUsed: {
       type: String,
@@ -94,7 +112,42 @@ const JobSchema = new Schema(
   { timestamps: true }
 );
 
+JobSchema.index({ user: 1, status: 1, updatedAt: -1 });
 JobSchema.index({ user: 1, type: 1, createdAt: -1 });
 JobSchema.index({ user: 1, createdAt: -1 });
 
+const JOB_STATUSES = ["queued", "processing", "completed", "failed"];
+const ACTIVE_JOB_STATUSES = ["queued", "processing", "WAITING", "ACTIVE"];
+const TERMINAL_JOB_STATUSES = ["completed", "failed", "COMPLETED", "FAILED"];
+
+const normalizeJobStatus = (rawStatus) => {
+  const value = String(rawStatus || "").trim().toLowerCase();
+  switch (value) {
+    case "queued":
+    case "waiting":
+      return "queued";
+    case "processing":
+    case "active":
+      return "processing";
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    default:
+      return "queued";
+  }
+};
+
+const isTerminalJobStatus = (rawStatus) => {
+  const normalized = String(rawStatus || "").trim().toLowerCase();
+  return normalized === "completed" || normalized === "failed";
+};
+
 export const Job = mongoose.model("Job", JobSchema);
+export {
+  JOB_STATUSES,
+  ACTIVE_JOB_STATUSES,
+  TERMINAL_JOB_STATUSES,
+  normalizeJobStatus,
+  isTerminalJobStatus,
+};

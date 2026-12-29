@@ -1,7 +1,12 @@
 import crypto from "crypto";
 import mongoose from "mongoose";
 import { Resume } from "../models/resumes.model.js";
-import { Job } from "../models/jobs.models.js";
+import {
+  Job,
+  ACTIVE_JOB_STATUSES,
+  normalizeJobStatus,
+  isTerminalJobStatus,
+} from "../models/jobs.models.js";
 import { mainqueue } from "../bullmq/producer.js";
 import { createRedisClient } from "../db/redis.js";
 import { uploadFileOnCloudinary, safeUnlink } from "../utils/cloudinary.js";
@@ -18,20 +23,50 @@ import { ApiError } from "../utils/apierror.js";
 import { Apiresponse } from "../utils/Apiresponse.js";
 
 const USER_TOOL_TYPES = ["ats-evaluation", "ats-enhancement", "roast"];
+const STALE_JOB_MS = 10 * 60 * 1000;
+const SSE_DB_CHECK_MS = 5000;
 
-const mapQueueState = (status) => {
-  switch (status) {
-    case "WAITING":
-      return "queued";
-    case "ACTIVE":
-      return "processing";
-    case "COMPLETED":
-      return "completed";
-    case "FAILED":
-      return "failed";
-    default:
-      return "queued";
+const computeJobProgress = (job, normalizedStatus) => {
+  if (normalizedStatus === "completed") return 100;
+  if (typeof job?.progress === "number" && job.progress > 0) {
+    return Math.min(99, Math.max(0, job.progress));
   }
+  const nodes = Array.isArray(job?.nodeProgress) ? job.nodeProgress : [];
+  if (nodes.length > 0) {
+    let weighted = 0;
+    for (const item of nodes) {
+      if (item?.status === "done") weighted += 1;
+      else if (item?.status === "running") weighted += 0.35;
+    }
+    const derived = Math.round((weighted / nodes.length) * 95);
+    if (derived > 0) return derived;
+  }
+  return normalizedStatus === "processing" ? 5 : 0;
+};
+
+const serializeJob = (job) => {
+  const status = normalizeJobStatus(job.status);
+  const progress = computeJobProgress(job, status);
+  const error =
+    status === "failed" ? job.error || job.result?.error || "Job failed" : null;
+  const stage = job.stage || status;
+  return {
+    jobId: job.jobId,
+    type: job.type,
+    mode: job.mode || null,
+    resumeId: job.resume?._id || job.resume || null,
+    resumeName: job.resume?.name || job.inputMeta?.resumeName || "",
+    status,
+    progress,
+    stage,
+    result: job.result || null,
+    error,
+    nodeProgress: job.nodeProgress || [],
+    metrics: job.metrics || null,
+    completedAt: job.completedAt || null,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+  };
 };
 
 const cleanupRequestFiles = (req) => {
@@ -120,7 +155,10 @@ const enqueueToolJob = async ({
     resume: resume?._id || null,
     type,
     mode,
-    status: "WAITING",
+    status: "queued",
+    progress: 0,
+    stage: "queued",
+    error: null,
     resumeLinkUsed: resume.imageUrl,
     jdImageUrl,
     inputMeta: {
@@ -146,10 +184,14 @@ const enqueueToolJob = async ({
       { jobId: dbJob.jobId }
     );
   } catch (err) {
+    const errorMessage = err?.message || "Failed to enqueue job";
     await Job.findByIdAndUpdate(dbJob._id, {
       $set: {
-        status: "FAILED",
-        result: { error: err?.message || "Failed to enqueue job" },
+        status: "failed",
+        stage: "failed",
+        error: errorMessage,
+        completedAt: new Date(),
+        result: { error: errorMessage },
       },
     });
     throw err;
@@ -291,23 +333,16 @@ const getJobById = asynchandler(async (req, res) => {
     throw new ApiError(400, "jobId is required");
   }
 
-  const job = await Job.findOne({ jobId, user: req.user._id }).lean();
+  const job = await Job.findOne({ jobId, user: req.user._id })
+    .populate("resume", "name imageUrl latexStatus extractionStatus")
+    .lean();
   if (!job) {
     throw new ApiError(404, "Job not found");
   }
 
-  return res.status(200).json(
-    new Apiresponse(
-      200,
-      {
-        job: {
-          ...job,
-          queueState: mapQueueState(job.status),
-        },
-      },
-      "Job fetched successfully"
-    )
-  );
+  return res
+    .status(200)
+    .json(new Apiresponse(200, serializeJob(job), "Job fetched successfully"));
 });
 
 const streamJobProgress = asynchandler(async (req, res) => {
@@ -316,7 +351,9 @@ const streamJobProgress = asynchandler(async (req, res) => {
     throw new ApiError(400, "jobId is required");
   }
 
-  const job = await Job.findOne({ jobId, user: req.user._id }).lean();
+  const job = await Job.findOne({ jobId, user: req.user._id })
+    .populate("resume", "name")
+    .lean();
   if (!job) {
     throw new ApiError(404, "Job not found");
   }
@@ -329,23 +366,15 @@ const streamJobProgress = asynchandler(async (req, res) => {
     res.flushHeaders();
   }
 
-  const writeEvent = (eventName, data) => {
+  const writeDataFrame = (data) => {
     if (res.writableEnded) return;
-    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
   };
 
-  writeEvent("snapshot", {
-    jobId: job.jobId,
-    type: job.type,
-    mode: job.mode,
-    status: job.status,
-    queueState: mapQueueState(job.status),
-    nodeProgress: job.nodeProgress || [],
-    metrics: job.metrics || null,
-    result: job.result || null,
-  });
+  const initialPayload = serializeJob(job);
+  writeDataFrame(initialPayload);
 
-  if (job.status === "COMPLETED" || job.status === "FAILED") {
+  if (isTerminalJobStatus(initialPayload.status)) {
     res.end();
     return;
   }
@@ -353,6 +382,11 @@ const streamJobProgress = asynchandler(async (req, res) => {
   const subscriber = createRedisClient();
   const channel = getJobChannel(jobId);
   let closed = false;
+  let dbCheckInFlight = false;
+
+  const onError = () => {
+    void 0;
+  };
 
   const heartbeat = setInterval(() => {
     if (!res.writableEnded) {
@@ -360,15 +394,25 @@ const streamJobProgress = asynchandler(async (req, res) => {
     }
   }, 20000);
 
+  let dbSafetyTimer = null;
+
   const cleanup = async () => {
     if (closed) return;
     closed = true;
     clearInterval(heartbeat);
+    if (dbSafetyTimer) {
+      clearInterval(dbSafetyTimer);
+      dbSafetyTimer = null;
+    }
+    req.off("close", cleanup);
+    subscriber.off("message", onMessage);
+    subscriber.off("error", onError);
     try {
       await subscriber.unsubscribe(channel);
     } catch {
       void 0;
     }
+    subscriber.removeAllListeners();
     try {
       await subscriber.quit();
     } catch {
@@ -381,30 +425,85 @@ const streamJobProgress = asynchandler(async (req, res) => {
     }
   };
 
-  subscriber.on("error", () => {
-    void 0;
-  });
+  const checkDatabaseState = async () => {
+    if (closed || dbCheckInFlight) return;
+    dbCheckInFlight = true;
+    try {
+      const latest = await Job.findOne({ jobId, user: req.user._id })
+        .populate("resume", "name")
+        .lean();
+      if (!latest || closed) return;
+      const normalized = serializeJob(latest);
+      if (isTerminalJobStatus(normalized.status)) {
+        writeDataFrame(normalized);
+        await cleanup();
+      }
+    } catch {
+      void 0;
+    } finally {
+      dbCheckInFlight = false;
+    }
+  };
 
-  subscriber.on("message", async (incomingChannel, message) => {
+  const onMessage = async (incomingChannel, message) => {
     if (incomingChannel !== channel || closed) return;
     try {
       const parsed = JSON.parse(message);
-      writeEvent(parsed.event || "node_progress", parsed);
-      if (
-        parsed.overallStatus === "COMPLETED" ||
-        parsed.overallStatus === "FAILED" ||
+      const rawStatus = parsed.status || parsed.overallStatus;
+      const normalizedStatus = rawStatus
+        ? normalizeJobStatus(rawStatus)
+        : parsed.event === "job_completed"
+          ? "completed"
+          : parsed.event === "job_failed"
+            ? "failed"
+            : "processing";
+
+      const isTerminal =
+        isTerminalJobStatus(normalizedStatus) ||
         parsed.event === "job_completed" ||
-        parsed.event === "job_failed"
-      ) {
+        parsed.event === "job_failed";
+
+      const payload = {
+        jobId: parsed.jobId || jobId,
+        type: parsed.type || initialPayload.type,
+        status: normalizedStatus,
+        progress:
+          normalizedStatus === "completed"
+            ? 100
+            : typeof parsed.progress === "number"
+              ? parsed.progress
+              : undefined,
+        stage: parsed.stage || normalizedStatus,
+        result: parsed.result !== undefined ? parsed.result : undefined,
+        error:
+          normalizedStatus === "failed"
+            ? parsed.error || parsed.message || parsed.result?.error || "Job failed"
+            : null,
+        ...(parsed.event ? { event: parsed.event } : {}),
+        ...(parsed.node ? { node: parsed.node } : {}),
+        ...(parsed.label ? { label: parsed.label } : {}),
+        ...(parsed.nodeStatus ? { nodeStatus: parsed.nodeStatus } : {}),
+        ...(parsed.message ? { message: parsed.message } : {}),
+        ...(parsed.metrics ? { metrics: parsed.metrics } : {}),
+        updatedAt: parsed.timestamp || new Date().toISOString(),
+      };
+
+      writeDataFrame(payload);
+
+      if (isTerminal) {
         await cleanup();
       }
     } catch {
       void 0;
     }
-  });
+  };
+
+  subscriber.on("error", onError);
+  subscriber.on("message", onMessage);
 
   await subscriber.subscribe(channel);
-  req.on("close", cleanup);
+  dbSafetyTimer = setInterval(checkDatabaseState, SSE_DB_CHECK_MS);
+  req.once("close", cleanup);
 });
 
 const fetchPaginatedHistory = async (req, forcedType = null) => {
@@ -463,7 +562,19 @@ const fetchPaginatedHistory = async (req, forcedType = null) => {
   ]);
 
   return {
-    items: items.map((item) => ({ ...item, queueState: mapQueueState(item.status) })),
+    items: items.map((item) => {
+      const normalizedStatus = normalizeJobStatus(item.status);
+      return {
+        ...item,
+        status: normalizedStatus,
+        queueState: normalizedStatus,
+        progress: computeJobProgress(item, normalizedStatus),
+        error:
+          normalizedStatus === "failed"
+            ? item.error || item.result?.error || "Job failed"
+            : null,
+      };
+    }),
     pagination: {
       page,
       limit,
@@ -502,56 +613,86 @@ const getRoastHistory = asynchandler(async (req, res) => {
 });
 
 const getActiveJobs = asynchandler(async (req, res) => {
-  const recentWindow = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const [inFlightJobs, recentFinishedJobs] = await Promise.all([
-    Job.find({
-      user: req.user._id,
-      status: { $in: ["WAITING", "ACTIVE"] },
-    })
-      .sort({ createdAt: -1 })
-      .populate("resume", "name imageUrl latexStatus extractionStatus")
-      .lean(),
-    Job.find({
-      user: req.user._id,
-      status: { $in: ["COMPLETED", "FAILED"] },
-      updatedAt: { $gte: recentWindow },
-    })
-      .sort({ updatedAt: -1 })
-      .limit(20)
-      .populate("resume", "name imageUrl latexStatus extractionStatus")
-      .lean(),
-  ]);
+  const now = new Date();
+  const staleCutoff = new Date(now.getTime() - STALE_JOB_MS);
 
-  const decorate = (job) => ({
-    jobId: job.jobId,
-    resumeId: job.resume?._id || job.resume || null,
-    resumeName: job.resume?.name || job.inputMeta?.resumeName || "",
-    type: job.type,
-    mode: job.mode || null,
-    status: mapQueueState(job.status),
-    rawStatus: job.status,
-    nodeProgress: job.nodeProgress || [],
-    error: job.status === "FAILED" ? job.result?.error || "Job failed" : null,
-    createdAt: job.createdAt,
-    updatedAt: job.updatedAt,
-  });
+  await Job.updateMany(
+    {
+      user: req.user._id,
+      status: { $in: ACTIVE_JOB_STATUSES },
+      updatedAt: { $lt: staleCutoff },
+    },
+    {
+      $set: {
+        status: "failed",
+        stage: "failed",
+        error: "Job expired during server restart",
+        completedAt: now,
+        result: { error: "Job expired during server restart" },
+      },
+    }
+  );
 
-  const queued = inFlightJobs.filter((j) => j.status === "WAITING").map(decorate);
-  const processing = inFlightJobs.filter((j) => j.status === "ACTIVE").map(decorate);
-  const completed = recentFinishedJobs.filter((j) => j.status === "COMPLETED").map(decorate);
-  const failed = recentFinishedJobs.filter((j) => j.status === "FAILED").map(decorate);
+  const inFlightJobs = await Job.find({
+    user: req.user._id,
+    status: { $in: ACTIVE_JOB_STATUSES },
+  })
+    .sort({ createdAt: -1 })
+    .populate("resume", "name imageUrl latexStatus extractionStatus")
+    .lean();
+
+  const staleCompletedIds = [];
+  const genuinelyActive = [];
+
+  for (const job of inFlightJobs) {
+    const resumeExtractionDone =
+      job.type === "resume-skill-extract" &&
+      job.resume?.extractionStatus === "READY";
+    const resumeLatexDone =
+      job.type === "latex-convert" && job.resume?.latexStatus === "READY";
+    const hasCompletedResult =
+      Boolean(job.completedAt) ||
+      (job.result &&
+        typeof job.result === "object" &&
+        !job.result.error &&
+        Object.keys(job.result).length > 0 &&
+        ["roast", "ats-evaluation", "ats-enhancement"].includes(job.type));
+
+    if (resumeExtractionDone || resumeLatexDone || hasCompletedResult) {
+      staleCompletedIds.push(job._id);
+      continue;
+    }
+
+    genuinelyActive.push(serializeJob(job));
+  }
+
+  if (staleCompletedIds.length > 0) {
+    await Job.updateMany(
+      { _id: { $in: staleCompletedIds } },
+      {
+        $set: {
+          status: "completed",
+          progress: 100,
+          stage: "completed",
+          completedAt: now,
+          error: null,
+        },
+      }
+    );
+  }
+
+  const queued = genuinelyActive.filter((j) => j.status === "queued");
+  const processing = genuinelyActive.filter((j) => j.status === "processing");
 
   return res.status(200).json(
     new Apiresponse(
       200,
       {
-        jobs: [...processing, ...queued, ...completed, ...failed],
+        jobs: [...processing, ...queued],
         queued,
         processing,
-        completed,
-        failed,
       },
-      "Active and recent jobs fetched successfully"
+      "Active jobs fetched successfully"
     )
   );
 });
