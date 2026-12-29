@@ -1,8 +1,7 @@
 import { connection } from "../db/redis.js";
-import { ApiError } from "../utils/apierror.js";
 
 const DEFAULT_WINDOW_SECONDS = 15 * 60;
-const DEFAULT_MAX_REQUESTS = 15;
+const DEFAULT_MAX_REQUESTS = 30;
 
 export const createAiJobRateLimiter = ({
   windowSeconds = DEFAULT_WINDOW_SECONDS,
@@ -36,22 +35,10 @@ export const createAiJobRateLimiter = ({
       }
 
       return next();
-    } catch (error) {
-      if (error instanceof ApiError) {
-        return res.status(error.Statuscode).json({
-          success: false,
-          message: error.message,
-        });
-      }
+    } catch {
       return next();
     }
   };
 };
 
 export const aiJobRateLimiter = createAiJobRateLimiter();
-
-export const publicNoteRateLimiter = createAiJobRateLimiter({
-  windowSeconds: 15 * 60,
-  maxRequests: 10,
-  keyPrefix: "graphcv:rl:note",
-});

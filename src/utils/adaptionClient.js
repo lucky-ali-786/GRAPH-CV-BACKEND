@@ -9,6 +9,9 @@ const MODELS = {
   synthesizer: process.env.ADAPTION_SYNTH_MODEL || "glm-5.2",
 };
 
+const STRICT_JSON_SYSTEM_PROMPT =
+  "Return ONLY raw valid JSON matching the exact requested schema. Do not include markdown code fences, commentary, explanations, or <think> reasoning text. Escape all double quotes inside string values properly.";
+
 const getApiKey = () => {
   const key = process.env.ADAPTION_API_KEY;
   if (!key) {
@@ -32,6 +35,16 @@ const normalizeUsage = (usage) => {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: totalTokens,
+  };
+};
+
+const mergeUsage = (a, b) => {
+  const u1 = normalizeUsage(a);
+  const u2 = normalizeUsage(b);
+  return {
+    prompt_tokens: u1.prompt_tokens + u2.prompt_tokens,
+    completion_tokens: u1.completion_tokens + u2.completion_tokens,
+    total_tokens: u1.total_tokens + u2.total_tokens,
   };
 };
 
@@ -115,29 +128,207 @@ const fetchCloudinaryImageAsDataUrl = async (imageUrl) => {
   }
 };
 
-const parseModelJson = (rawText) => {
-  if (!rawText || typeof rawText !== "string") return null;
+const stripReasoningAndFences = (rawText) => {
+  let text = String(rawText || "");
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  const closeThinkIndex = text.toLowerCase().lastIndexOf("</think>");
+  if (closeThinkIndex !== -1) {
+    text = text.slice(closeThinkIndex + "</think>".length);
+  }
+  text = text.replace(/```(?:json|JSON)?\s*/g, "").replace(/```/g, "");
+  return text.trim();
+};
 
-  const cleaned = rawText
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/```\s*$/i, "")
-    .trim();
+const extractBalancedJson = (text, openChar, closeChar) => {
+  const start = text.indexOf(openChar);
+  if (start === -1) return null;
 
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    const start = cleaned.indexOf("{");
-    const end = cleaned.lastIndexOf("}");
-    if (start !== -1 && end > start) {
-      try {
-        return JSON.parse(cleaned.slice(start, end + 1));
-      } catch {
-        return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
       }
     }
-    return null;
   }
+
+  return null;
+};
+
+const repairJsonString = (input) => {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    const code = input.charCodeAt(i);
+
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      if (code < 0x20) {
+        out += `\\u${code.toString(16).padStart(4, "0")}`;
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  let noTrailingCommas = "";
+  inString = false;
+  escaped = false;
+
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i];
+
+    if (inString) {
+      noTrailingCommas += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      noTrailingCommas += ch;
+      continue;
+    }
+
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) {
+        j += 1;
+      }
+      if (out[j] === "}" || out[j] === "]") {
+        continue;
+      }
+    }
+
+    noTrailingCommas += ch;
+  }
+
+  return noTrailingCommas;
+};
+
+const tryParseCandidate = (candidate) => {
+  if (!candidate) return { ok: false, value: null };
+  try {
+    return { ok: true, value: JSON.parse(candidate) };
+  } catch {
+    try {
+      const repaired = repairJsonString(candidate);
+      return { ok: true, value: JSON.parse(repaired) };
+    } catch {
+      return { ok: false, value: null };
+    }
+  }
+};
+
+const parseLLMJson = (rawText, { expectArray = false } = {}) => {
+  if (!rawText || typeof rawText !== "string") return null;
+
+  const cleaned = stripReasoningAndFences(rawText);
+  if (!cleaned) return null;
+
+  const direct = tryParseCandidate(cleaned);
+  if (direct.ok) {
+    if (expectArray && Array.isArray(direct.value)) return direct.value;
+    if (!expectArray && direct.value && typeof direct.value === "object") return direct.value;
+  }
+
+  const primaryPair = expectArray ? ["[", "]"] : ["{", "}"];
+  const secondaryPair = expectArray ? ["{", "}"] : ["[", "]"];
+
+  const primaryCandidate = extractBalancedJson(cleaned, primaryPair[0], primaryPair[1]);
+  const primaryAttempt = tryParseCandidate(primaryCandidate);
+  if (primaryAttempt.ok) return primaryAttempt.value;
+
+  const firstIdx = cleaned.indexOf(primaryPair[0]);
+  const lastIdx = cleaned.lastIndexOf(primaryPair[1]);
+  if (firstIdx !== -1 && lastIdx > firstIdx) {
+    const looseAttempt = tryParseCandidate(cleaned.slice(firstIdx, lastIdx + 1));
+    if (looseAttempt.ok) return looseAttempt.value;
+  }
+
+  const secondaryCandidate = extractBalancedJson(cleaned, secondaryPair[0], secondaryPair[1]);
+  const secondaryAttempt = tryParseCandidate(secondaryCandidate);
+  if (secondaryAttempt.ok && !expectArray) return secondaryAttempt.value;
+
+  return null;
+};
+
+const logRawJsonFailure = (label, rawText) => {
+  const safe = String(rawText || "");
+  const head = safe.slice(0, 300);
+  const tail = safe.length > 300 ? safe.slice(-300) : "";
+  console.error(
+    `LLM JSON parse failure [${label}] len=${safe.length}`,
+    JSON.stringify({ head, tail })
+  );
 };
 
 const extractChatText = (content) => {
@@ -168,6 +359,16 @@ const buildMessages = (systemPrompt, prompt, imageDataUrl) => {
   return messages;
 };
 
+const isUnsupportedResponseFormatError = (status, data) => {
+  if (status !== 400 && status !== 422) return false;
+  const serialized = JSON.stringify(data || {}).toLowerCase();
+  return (
+    serialized.includes("response_format") ||
+    serialized.includes("json_object") ||
+    serialized.includes("unsupported parameter")
+  );
+};
+
 const callAdaptionChat = async ({
   model = MODELS.fastVision,
   prompt,
@@ -177,10 +378,11 @@ const callAdaptionChat = async ({
   maxCompletionTokens = 4096,
   temperature = 0.2,
   timeoutMs = 60000,
+  responseFormat = null,
 }) => {
   const messages = buildMessages(systemPrompt, prompt, imageDataUrl);
 
-  const runOnce = async (targetModel, effort, maxTokens) => {
+  const runOnce = async (targetModel, effort, maxTokens, formatOption) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -194,6 +396,9 @@ const callAdaptionChat = async ({
 
       if (effort) {
         payload.reasoning_effort = effort;
+      }
+      if (formatOption) {
+        payload.response_format = formatOption;
       }
 
       const response = await fetch(`${ADAPTION_BASE_URL}/chat/completions`, {
@@ -209,6 +414,9 @@ const callAdaptionChat = async ({
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
+        if (formatOption && isUnsupportedResponseFormatError(response.status, data)) {
+          return runOnce(targetModel, effort, maxTokens, null);
+        }
         const message =
           data?.error?.message ||
           data?.detail ||
@@ -231,7 +439,7 @@ const callAdaptionChat = async ({
     }
   };
 
-  let result = await runOnce(model, reasoningEffort, maxCompletionTokens);
+  let result = await runOnce(model, reasoningEffort, maxCompletionTokens, responseFormat);
 
   if (!result.text) {
     console.error(
@@ -249,7 +457,8 @@ const callAdaptionChat = async ({
     result = await runOnce(
       fallbackModel,
       "none",
-      Math.max(maxCompletionTokens, 4096)
+      Math.max(maxCompletionTokens, 4096),
+      responseFormat
     );
   }
 
@@ -260,11 +469,83 @@ const callAdaptionChat = async ({
   return result;
 };
 
+const callAdaptionJson = async ({
+  label = "json-step",
+  model = MODELS.synthesizer,
+  prompt,
+  systemPrompt = STRICT_JSON_SYSTEM_PROMPT,
+  imageDataUrl = null,
+  reasoningEffort = "none",
+  maxCompletionTokens = 4096,
+  temperature = 0.2,
+  timeoutMs = 60000,
+  schemaHint = "",
+  expectArray = false,
+}) => {
+  const effectiveMaxTokens = Math.max(4096, maxCompletionTokens);
+  const responseFormat = expectArray ? null : { type: "json_object" };
+
+  const primary = await callAdaptionChat({
+    model,
+    prompt,
+    systemPrompt: systemPrompt || STRICT_JSON_SYSTEM_PROMPT,
+    imageDataUrl,
+    reasoningEffort,
+    maxCompletionTokens: effectiveMaxTokens,
+    temperature,
+    timeoutMs,
+    responseFormat,
+  });
+
+  const primaryParsed = parseLLMJson(primary.text, { expectArray });
+  if (primaryParsed !== null) {
+    return {
+      ...primary,
+      parsed: primaryParsed,
+    };
+  }
+
+  const repairPrompt = `Fix the malformed output below into strictly valid JSON only.
+Do NOT drop meaningful content. Do NOT include markdown fences, commentary, or <think> tags. Escape double quotes and newlines inside strings properly.${schemaHint ? `\n\nEXPECTED SCHEMA:\n${schemaHint}` : ""}
+
+BROKEN OUTPUT:
+${primary.text.slice(0, 14000)}`;
+
+  const repairModel = MODELS.synthesizer;
+  const repair = await callAdaptionChat({
+    model: repairModel,
+    prompt: repairPrompt,
+    systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
+    reasoningEffort: "none",
+    maxCompletionTokens: Math.max(effectiveMaxTokens, 6144),
+    temperature: 0.1,
+    timeoutMs: 60000,
+    responseFormat: expectArray ? null : { type: "json_object" },
+  });
+
+  const repairParsed = parseLLMJson(repair.text, { expectArray });
+  if (repairParsed !== null) {
+    return {
+      text: repair.text,
+      finishReason: repair.finishReason,
+      modelUsed: repair.modelUsed,
+      usage: mergeUsage(primary.usage, repair.usage),
+      parsed: repairParsed,
+    };
+  }
+
+  logRawJsonFailure(`${label}:primary`, primary.text);
+  logRawJsonFailure(`${label}:repair`, repair.text);
+  throw new Error(`${label} returned invalid JSON`);
+};
+
 export {
   ADAPTION_BASE_URL,
   MODELS,
+  STRICT_JSON_SYSTEM_PROMPT,
   callAdaptionChat,
-  parseModelJson,
+  callAdaptionJson,
+  parseLLMJson,
   fetchCloudinaryImageAsDataUrl,
   isAllowedCloudinaryUrl,
   normalizeUsage,

@@ -6,15 +6,12 @@ import { mainqueue } from "../bullmq/producer.js";
 import {
   uploadFileOnCloudinary,
   deleteFromCloudinary,
-  safeUnlink,
 } from "../utils/cloudinary.js";
 import { buildInitialNodeProgress } from "../utils/usageMetrics.js";
 import { SKILL_EXTRACTOR_NODES } from "../langgraph/skillExtractor.js";
 import { asynchandler } from "../utils/asynchandler.js";
 import { ApiError } from "../utils/apierror.js";
 import { Apiresponse } from "../utils/Apiresponse.js";
-
-const MAX_FREE_RESUMES = 10;
 
 const generateDefaultResumeName = async (userId) => {
   const count = await Resume.countDocuments({ user: userId });
@@ -39,8 +36,6 @@ const enqueueSkillExtractJob = async ({ userId, resume }) => {
     resumeLinkUsed: resume.imageUrl,
     inputMeta: {
       resumeName: resume.name,
-      creditCost: 0,
-      creditRefunded: false,
     },
     nodeProgress: buildInitialNodeProgress(SKILL_EXTRACTOR_NODES),
   });
@@ -82,17 +77,6 @@ const uploadResume = asynchandler(async (req, res) => {
     throw new ApiError(400, "Resume image file is required");
   }
 
-  if (!req.user.isPro) {
-    const existingCount = await Resume.countDocuments({ user: req.user._id });
-    if (existingCount >= MAX_FREE_RESUMES) {
-      safeUnlink(localFilePath);
-      throw new ApiError(
-        403,
-        `Free plan allows up to ${MAX_FREE_RESUMES} saved resumes. Delete an older resume or upgrade to Pro.`
-      );
-    }
-  }
-
   const uploaded = await uploadFileOnCloudinary(localFilePath);
   if (!uploaded?.secure_url) {
     throw new ApiError(500, "Failed to upload resume image to cloud storage");
@@ -103,10 +87,11 @@ const uploadResume = asynchandler(async (req, res) => {
     ? requestedName.slice(0, 120)
     : await generateDefaultResumeName(req.user._id);
 
+  const existingCount = await Resume.countDocuments({ user: req.user._id });
   const shouldSetDefault =
     req.body?.isDefault === true ||
     req.body?.isDefault === "true" ||
-    (await Resume.countDocuments({ user: req.user._id })) === 0;
+    existingCount === 0;
 
   if (shouldSetDefault) {
     await Resume.updateMany({ user: req.user._id }, { $set: { isDefault: false } });
@@ -131,10 +116,13 @@ const uploadResume = asynchandler(async (req, res) => {
     new Apiresponse(
       202,
       {
-        resume,
         jobId: dbJob.jobId,
+        resumeId: resume._id,
+        type: dbJob.type,
+        status: "queued",
+        resume,
       },
-      "Resume saved to profile; skill extraction started"
+      "Resume saved to profile; skill extraction queued"
     )
   );
 });
@@ -265,7 +253,13 @@ const reExtractSkills = asynchandler(async (req, res) => {
       return res.status(202).json(
         new Apiresponse(
           202,
-          { resume, jobId: activeJob.jobId },
+          {
+            jobId: activeJob.jobId,
+            resumeId: resume._id,
+            type: activeJob.type,
+            status: activeJob.status === "ACTIVE" ? "processing" : "queued",
+            resume,
+          },
           "Skill extraction is already in progress"
         )
       );
@@ -284,7 +278,13 @@ const reExtractSkills = asynchandler(async (req, res) => {
   return res.status(202).json(
     new Apiresponse(
       202,
-      { resume, jobId: dbJob.jobId },
+      {
+        jobId: dbJob.jobId,
+        resumeId: resume._id,
+        type: dbJob.type,
+        status: "queued",
+        resume,
+      },
       "Skill extraction retry queued"
     )
   );

@@ -8,7 +8,11 @@ import usersRouter from "./routes/users.routes.js";
 import resumesRouter from "./routes/resumes.routes.js";
 import latexRouter from "./routes/latex.routes.js";
 import uploadsRouter from "./routes/uploads.routes.js";
-import paymentRoutes from "./routes/payment.routes.js";
+import {
+  VerifyJwt,
+  sendTokenExpiredResponse,
+} from "./middlewares/user_authorization.js";
+import { getActiveJobs } from "./controllers/uploads.controller.js";
 
 const require = createRequire(import.meta.url);
 const swaggerUi = require("swagger-ui-express");
@@ -34,7 +38,7 @@ app.use(express.static("public"));
 app.get("/", (req, res) => {
   res.json({
     name: "Graph CV API",
-    version: "2.0.0",
+    version: "2.1.0",
     architecture: "decoupled-profile-first",
     status: "ok",
     docs: "/api-docs",
@@ -43,7 +47,7 @@ app.get("/", (req, res) => {
       resumes: "/api/v1/resumes",
       latex: "/api/v1/latex",
       uploads: "/api/v1/uploads",
-      payments: "/payments",
+      jobs: "/api/v1/jobs/active",
       health: "/health",
     },
   });
@@ -57,14 +61,22 @@ app.get("/health", (req, res) => {
   });
 });
 
+app.get("/api/v1/jobs/active", VerifyJwt, getActiveJobs);
 app.use("/api/v1/users", usersRouter);
 app.use("/api/v1/resumes", resumesRouter);
 app.use("/api/v1/latex", latexRouter);
 app.use("/api/v1/uploads", uploadsRouter);
-app.use("/payments", paymentRoutes);
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 
 app.use((err, req, res, next) => {
+  if (
+    err?.name === "TokenExpiredError" ||
+    err?.name === "JsonWebTokenError" ||
+    err?.name === "NotBeforeError" ||
+    String(err?.message || "").toLowerCase().includes("jwt expired")
+  ) {
+    return sendTokenExpiredResponse(res);
+  }
   if (err?.code === "LIMIT_FILE_SIZE") {
     return res.status(413).json({
       success: false,
@@ -82,10 +94,14 @@ app.use((err, req, res, next) => {
     });
   }
   const status = err?.Statuscode || err?.status || 500;
-  return res.status(status).json({
+  const payload = {
     success: false,
     message: err?.message || "Internal server error",
-  });
+  };
+  if (err?.code) {
+    payload.code = err.code;
+  }
+  return res.status(status).json(payload);
 });
 
 export { app, server };

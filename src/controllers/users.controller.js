@@ -1,37 +1,12 @@
-import crypto from "crypto";
 import { User, normalizeSkillCategory, mergeUserSkills } from "../models/users.model.js";
 import { Resume } from "../models/resumes.model.js";
+import {
+  buildCookieOptions,
+  clearAuthCookies,
+} from "../middlewares/user_authorization.js";
 import { asynchandler } from "../utils/asynchandler.js";
 import { ApiError } from "../utils/apierror.js";
 import { Apiresponse } from "../utils/Apiresponse.js";
-
-const buildCookieOptions = () => {
-  const isProd = process.env.NODE_ENV === "production";
-  return {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? "none" : "lax",
-  };
-};
-
-const sanitizeUsername = (raw = "") =>
-  String(raw)
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9._-]+/g, "")
-    .replace(/^[._-]+|[._-]+$/g, "")
-    .slice(0, 32);
-
-const generateUniqueUsername = async (baseName) => {
-  const cleaned = sanitizeUsername(baseName) || "user";
-  for (let i = 0; i < 5; i += 1) {
-    const suffix = crypto.randomBytes(2).toString("hex");
-    const candidate = `${cleaned.slice(0, 27)}_${suffix}`;
-    const exists = await User.exists({ username: candidate });
-    if (!exists) return candidate;
-  }
-  return `user_${crypto.randomBytes(4).toString("hex")}`;
-};
 
 const generateAccessAndRefreshTokens = async (userId) => {
   const user = await User.findById(userId).select("+refreshToken");
@@ -47,18 +22,15 @@ const generateAccessAndRefreshTokens = async (userId) => {
 
 const serializeUser = (user) => ({
   _id: user._id,
-  username: user.username || "",
   name: user.name,
   email: user.email,
-  credits: user.credits,
-  isPro: user.isPro,
   skills: user.skills || [],
   createdAt: user.createdAt,
   updatedAt: user.updatedAt,
 });
 
 const register = asynchandler(async (req, res) => {
-  const { name, username, email, password } = req.body || {};
+  const { name, email, password } = req.body || {};
 
   if (!name || !email || !password) {
     throw new ApiError(400, "name, email, and password are required");
@@ -73,23 +45,8 @@ const register = asynchandler(async (req, res) => {
     throw new ApiError(409, "User with this email already exists");
   }
 
-  let finalUsername = "";
-  if (username !== undefined && String(username).trim() !== "") {
-    finalUsername = sanitizeUsername(username);
-    if (finalUsername.length < 3) {
-      throw new ApiError(400, "Username must be at least 3 alphanumeric characters");
-    }
-    const existingUsername = await User.findOne({ username: finalUsername });
-    if (existingUsername) {
-      throw new ApiError(409, "Username is already taken");
-    }
-  } else {
-    finalUsername = await generateUniqueUsername(name);
-  }
-
   const user = await User.create({
     name: String(name).trim(),
-    username: finalUsername,
     email: normalizedEmail,
     password,
   });
@@ -115,18 +72,14 @@ const register = asynchandler(async (req, res) => {
 });
 
 const login = asynchandler(async (req, res) => {
-  const { email, username, password } = req.body || {};
-  const identifier = String(email || username || "").trim().toLowerCase();
+  const { email, password } = req.body || {};
+  const normalizedEmail = String(email || "").trim().toLowerCase();
 
-  if (!identifier || !password) {
-    throw new ApiError(400, "Email or username and password are required");
+  if (!normalizedEmail || !password) {
+    throw new ApiError(400, "Email and password are required");
   }
 
-  const query = identifier.includes("@")
-    ? { email: identifier }
-    : { $or: [{ username: identifier }, { email: identifier }] };
-
-  const user = await User.findOne(query).select("+password");
+  const user = await User.findOne({ email: normalizedEmail }).select("+password");
   if (!user) {
     throw new ApiError(404, "User does not exist");
   }
@@ -163,11 +116,9 @@ const logout = asynchandler(async (req, res) => {
     { new: true }
   );
 
-  const cookieOptions = buildCookieOptions();
+  clearAuthCookies(res);
   return res
     .status(200)
-    .clearCookie("accessToken", cookieOptions)
-    .clearCookie("refreshToken", cookieOptions)
     .json(new Apiresponse(200, {}, "User logged out successfully"));
 });
 
@@ -204,11 +155,8 @@ const getProfile = asynchandler(async (req, res) => {
       {
         user: {
           _id: userDoc._id,
-          username: userDoc.username || "",
           name: userDoc.name,
           email: userDoc.email,
-          credits: userDoc.credits,
-          isPro: userDoc.isPro,
           skills: userDoc.skills || [],
         },
         resumes,
@@ -219,39 +167,19 @@ const getProfile = asynchandler(async (req, res) => {
 });
 
 const updateProfile = asynchandler(async (req, res) => {
-  const { name, username } = req.body || {};
-  const updates = {};
-
-  if (name !== undefined) {
-    const trimmedName = String(name).trim();
-    if (!trimmedName || trimmedName.length > 100) {
-      throw new ApiError(400, "Name must be between 1 and 100 characters");
-    }
-    updates.name = trimmedName;
+  const { name } = req.body || {};
+  if (name === undefined) {
+    throw new ApiError(400, "Provide name to update");
   }
 
-  if (username !== undefined) {
-    const cleaned = sanitizeUsername(username);
-    if (cleaned.length < 3) {
-      throw new ApiError(400, "Username must be at least 3 alphanumeric characters");
-    }
-    const existing = await User.findOne({
-      username: cleaned,
-      _id: { $ne: req.user._id },
-    });
-    if (existing) {
-      throw new ApiError(409, "Username is already taken");
-    }
-    updates.username = cleaned;
-  }
-
-  if (Object.keys(updates).length === 0) {
-    throw new ApiError(400, "Provide name or username to update");
+  const trimmedName = String(name).trim();
+  if (!trimmedName || trimmedName.length > 100) {
+    throw new ApiError(400, "Name must be between 1 and 100 characters");
   }
 
   const updated = await User.findByIdAndUpdate(
     req.user._id,
-    { $set: updates },
+    { $set: { name: trimmedName } },
     { new: true }
   ).select("-password -refreshToken");
 

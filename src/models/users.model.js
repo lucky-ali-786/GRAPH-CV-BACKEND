@@ -58,13 +58,6 @@ const SkillSchema = new Schema(
 
 const UserSchema = new Schema(
   {
-    username: {
-      type: String,
-      trim: true,
-      lowercase: true,
-      sparse: true,
-      unique: true,
-    },
     name: {
       type: String,
       required: true,
@@ -90,15 +83,6 @@ const UserSchema = new Schema(
       type: [SkillSchema],
       default: [],
     },
-    credits: {
-      type: Number,
-      default: 15,
-      min: 0,
-    },
-    isPro: {
-      type: Boolean,
-      default: false,
-    },
   },
   { timestamps: true }
 );
@@ -113,7 +97,6 @@ UserSchema.methods.generateAccessToken = function () {
       _id: this._id,
       email: this.email,
       name: this.name,
-      username: this.username || "",
     },
     process.env.ACCESS_TOKEN_SECRET,
     {

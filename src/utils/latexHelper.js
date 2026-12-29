@@ -1,11 +1,15 @@
-import { buildSkillRegex } from "./regexAtsEngine.js";
-
 const sanitizeLatexOutput = (rawText = "") => {
   if (!rawText || typeof rawText !== "string") return "";
   let cleaned = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
     .replace(/^```(?:latex|tex)?\s*/i, "")
     .replace(/```\s*$/i, "")
     .trim();
+
+  const closeThinkIndex = cleaned.toLowerCase().lastIndexOf("</think>");
+  if (closeThinkIndex !== -1) {
+    cleaned = cleaned.slice(closeThinkIndex + "</think>".length).trim();
+  }
 
   const docClassIdx = cleaned.indexOf("\\documentclass");
   if (docClassIdx !== -1) {
@@ -42,12 +46,10 @@ const validateLatexStructure = (latexCode = "") => {
     const env = match[2].trim();
     if (kind === "begin") {
       stack.push(env);
+    } else if (stack.length === 0 || stack[stack.length - 1] !== env) {
+      warnings.push(`Unbalanced environment: \\end{${env}}`);
     } else {
-      if (stack.length === 0 || stack[stack.length - 1] !== env) {
-        warnings.push(`Unbalanced environment: \\end{${env}}`);
-      } else {
-        stack.pop();
-      }
+      stack.pop();
     }
   }
   for (const unclosed of stack) {
@@ -60,190 +62,56 @@ const validateLatexStructure = (latexCode = "") => {
   };
 };
 
-const escapeLatexSkill = (skill = "") => {
-  return String(skill)
-    .trim()
-    .replace(/\\/g, "\\textbackslash{}")
-    .replace(/#/g, "\\#")
-    .replace(/\$/g, "\\$")
-    .replace(/%/g, "\\%")
-    .replace(/&/g, "\\&")
-    .replace(/_/g, "\\_")
-    .replace(/\{/g, "\\{")
-    .replace(/\}/g, "\\}")
-    .replace(/~/g, "\\textasciitilde{}")
-    .replace(/\^/g, "\\textasciicircum{}");
-};
+const extractConciseLatexError = (rawPayload = "") => {
+  let text = "";
+  if (typeof rawPayload === "string") {
+    try {
+      const parsed = JSON.parse(rawPayload);
+      text = String(parsed?.logs || parsed?.log || parsed?.error || parsed?.message || rawPayload);
+    } catch {
+      text = rawPayload;
+    }
+  } else if (rawPayload && typeof rawPayload === "object") {
+    text = String(rawPayload.logs || rawPayload.log || rawPayload.error || rawPayload.message || "");
+  }
 
-const unescapeLatexSkill = (raw = "") => {
-  return String(raw)
-    .replace(/\\#/g, "#")
-    .replace(/\\\$/g, "$")
-    .replace(/\\%/g, "%")
-    .replace(/\\&/g, "&")
-    .replace(/\\_/g, "_")
-    .replace(/\\\{/g, "{")
-    .replace(/\\\}/g, "}")
-    .replace(/\\textbackslash\{\}/g, "\\")
-    .replace(/\\textasciitilde\{\}/g, "~")
-    .replace(/\\textasciicircum\{\}/g, "^")
-    .trim();
-};
-
-const splitSkillItems = (rawListText) => {
-  return rawListText
-    .split(",")
-    .map((item) => item.trim())
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
     .filter(Boolean);
-};
 
-const applySkillsToLatex = (
-  latexCode,
-  { skillsToAdd = [], skillsToRemove = [] } = {}
-) => {
-  if (!latexCode || typeof latexCode !== "string") {
-    return {
-      updatedLatex: latexCode || "",
-      appliedDeterministically: false,
-      addedSkills: [],
-      removedSkills: [],
-    };
-  }
+  const errorLines = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const isErrorLine =
+      line.startsWith("!") ||
+      /^l\.\d+/.test(line) ||
+      /LaTeX Error:/i.test(line) ||
+      /Undefined control sequence/i.test(line) ||
+      /Runaway argument/i.test(line) ||
+      /Emergency stop/i.test(line) ||
+      /File .* not found/i.test(line) ||
+      /Missing /i.test(line);
 
-  const sectionHeaderRegex = /\\section\*?\{(?:Technical\s+)?Skills\}/i;
-  const headerMatch = sectionHeaderRegex.exec(latexCode);
-  if (!headerMatch) {
-    return {
-      updatedLatex: latexCode,
-      appliedDeterministically: false,
-      addedSkills: [],
-      removedSkills: [],
-    };
-  }
-
-  const sectionStart = headerMatch.index + headerMatch[0].length;
-  const restAfterHeader = latexCode.slice(sectionStart);
-  const nextSectionMatch = /\\section\*?\{|\\end\{document\}/i.exec(restAfterHeader);
-  const sectionEnd = nextSectionMatch
-    ? sectionStart + nextSectionMatch.index
-    : latexCode.length;
-
-  let sectionBody = latexCode.slice(sectionStart, sectionEnd);
-  const lineRegex = /(\\textbf\{([^}]+)\}\s*\{?:\s*)([^\\\n}]+)(\}?)/g;
-  const matchedLines = Array.from(sectionBody.matchAll(lineRegex));
-
-  if (matchedLines.length === 0) {
-    return {
-      updatedLatex: latexCode,
-      appliedDeterministically: false,
-      addedSkills: [],
-      removedSkills: [],
-    };
-  }
-
-  const removeSet = new Set(
-    (Array.isArray(skillsToRemove) ? skillsToRemove : [])
-      .map((item) => (typeof item === "string" ? item : item?.name || "").trim().toLowerCase())
-      .filter(Boolean)
-  );
-
-  const normalizedAdds = (Array.isArray(skillsToAdd) ? skillsToAdd : [])
-    .map((item) => ({
-      name: (typeof item === "string" ? item : item?.name || "").trim(),
-      category: (typeof item === "object" && item?.category ? item.category : "Other").trim(),
-    }))
-    .filter((item) => item.name.length > 0);
-
-  const removedSkills = [];
-  const addedSkills = [];
-
-  const parsedLines = matchedLines.map((m) => ({
-    fullMatch: m[0],
-    prefix: m[1],
-    label: m[2].trim(),
-    items: splitSkillItems(m[3]),
-    suffix: m[4] || "",
-  }));
-
-  for (const line of parsedLines) {
-    line.items = line.items.filter((item) => {
-      const plain = unescapeLatexSkill(item).toLowerCase();
-      if (removeSet.has(plain)) {
-        removedSkills.push(unescapeLatexSkill(item));
-        return false;
-      }
-      return true;
-    });
-  }
-
-  const existingAllLower = new Set(
-    parsedLines.flatMap((line) =>
-      line.items.map((item) => unescapeLatexSkill(item).toLowerCase())
-    )
-  );
-
-  const pickTargetLine = (category) => {
-    const catLower = String(category || "").toLowerCase();
-    for (const line of parsedLines) {
-      const labelLower = line.label.toLowerCase();
-      if (catLower.includes("lang") && labelLower.includes("lang")) return line;
-      if (catLower.includes("framework") && (labelLower.includes("framework") || labelLower.includes("librar"))) {
-        return line;
-      }
-      if (catLower.includes("database") && (labelLower.includes("database") || labelLower.includes("data"))) {
-        return line;
-      }
-      if (catLower.includes("cloud") && (labelLower.includes("cloud") || labelLower.includes("devops") || labelLower.includes("infra"))) {
-        return line;
-      }
-      if (catLower.includes("tool") && (labelLower.includes("tool") || labelLower.includes("platform"))) {
-        return line;
-      }
-      if (catLower.includes("core") && (labelLower.includes("concept") || labelLower.includes("core") || labelLower.includes("cs"))) {
-        return line;
+    if (isErrorLine) {
+      errorLines.push(line);
+      if (line.startsWith("!") && i + 1 < lines.length && lines[i + 1].startsWith("l.")) {
+        errorLines.push(lines[i + 1]);
+        i += 1;
       }
     }
-    return parsedLines[parsedLines.length - 1];
-  };
-
-  for (const skill of normalizedAdds) {
-    const lower = skill.name.toLowerCase();
-    const skillRegex = buildSkillRegex(skill.name);
-    const alreadyPresent =
-      existingAllLower.has(lower) ||
-      (skillRegex &&
-        parsedLines.some((line) =>
-          line.items.some((item) => {
-            skillRegex.lastIndex = 0;
-            return skillRegex.test(unescapeLatexSkill(item));
-          })
-        ));
-    if (alreadyPresent) continue;
-
-    const target = pickTargetLine(skill.category);
-    target.items.push(escapeLatexSkill(skill.name));
-    existingAllLower.add(lower);
-    addedSkills.push(skill.name);
+    if (errorLines.length >= 12) break;
   }
 
-  for (const line of parsedLines) {
-    const replacement = `${line.prefix}${line.items.join(", ")}${line.suffix}`;
-    sectionBody = sectionBody.replace(line.fullMatch, replacement);
+  if (errorLines.length > 0) {
+    return errorLines.join("\n").slice(0, 1200);
   }
 
-  const updatedLatex = `${latexCode.slice(0, sectionStart)}${sectionBody}${latexCode.slice(sectionEnd)}`;
-
-  return {
-    updatedLatex,
-    appliedDeterministically: true,
-    addedSkills,
-    removedSkills,
-  };
+  return lines.slice(-8).join("\n").slice(0, 800) || "Unknown LaTeX syntax or compilation error.";
 };
 
 export {
   sanitizeLatexOutput,
   validateLatexStructure,
-  escapeLatexSkill,
-  applySkillsToLatex,
+  extractConciseLatexError,
 };

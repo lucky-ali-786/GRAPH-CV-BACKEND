@@ -5,18 +5,17 @@ import {
   importLatex,
   getLatexState,
   saveLatex,
-  applySkills,
-  exportTex,
-  exportPdf,
+  compilePdfByResume,
+  compilePdfRaw,
 } from "../controllers/latex.controller.js";
 
 const router = Router();
 
+router.post("/compile", VerifyJwt, compilePdfRaw);
 router.post("/:resumeId/import", VerifyJwt, aiJobRateLimiter, importLatex);
 router.get("/:resumeId", VerifyJwt, getLatexState);
 router.put("/:resumeId", VerifyJwt, saveLatex);
-router.post("/:resumeId/apply-skills", VerifyJwt, aiJobRateLimiter, applySkills);
-router.get("/:resumeId/export/tex", VerifyJwt, exportTex);
-router.post("/:resumeId/export/pdf", VerifyJwt, exportPdf);
+router.post("/:resumeId/compile-pdf", VerifyJwt, compilePdfByResume);
+router.post("/:resumeId/export/pdf", VerifyJwt, compilePdfByResume);
 
 export default router;

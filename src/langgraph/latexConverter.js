@@ -27,24 +27,16 @@ async function Image_To_Latex_Generator(state) {
     ? `\n\nCACHED OCR TEXT FOR EXACT CONTENT REFERENCE:\n${state.extracted_text.slice(0, 7000)}`
     : "";
 
-  const prompt = `Convert the attached resume image into a clean, single-page, Overleaf-compatible ATS LaTeX document (Jake's Resume style).
+  const prompt = `Convert the attached resume image into a clean, crisp, single-page pdflatex-compatible ATS LaTeX document.
 
 STRICT REQUIREMENTS:
-1. Use ONLY standard LaTeX packages: article, geometry, enumitem, titlesec, hyperref, tabularx.
-2. Preserve all exact content from the resume image without inventing metrics, companies, or skills.
-3. Escape special characters properly (\&, \%, \$, \#, \_, C++, etc.).
-4. Format the Skills section cleanly as:
-\\section{Technical Skills}
-\\begin{itemize}[leftmargin=0.15in, label={}]
-  \\small{\\item{
-    \\textbf{Languages}{: ...} \\\\
-    \\textbf{Frameworks \\& Libraries}{: ...} \\\\
-    \\textbf{Databases}{: ...} \\\\
-    \\textbf{Cloud \\& DevOps}{: ...} \\\\
-    \\textbf{Tools \\& Platforms}{: ...}
-  }}
-\\end{itemize}
-5. Return ONLY raw LaTeX starting with \\documentclass and ending with \\end{document}. No markdown fences and no commentary.${ocrContext}`;
+1. Use \\documentclass[letterpaper,10pt]{article} and ONLY standard TeX Live packages: geometry, enumitem, hyperref, titlesec, tabularx, xcolor, lmodern.
+2. Do NOT use obscure custom .cls files, external image assets, glyphtounicode, fullpage, or fontawesome packages that can fail pdflatex compilation.
+3. Preserve all exact content from the resume image without inventing metrics, companies, or skills.
+4. Escape all special LaTeX characters properly (\\&, \\%, \\$, \\#, \\_, \\textasciitilde{}, \\textasciicircum{}).
+5. Use tight balanced margins (e.g. left=0.5in, right=0.5in, top=0.45in, bottom=0.45in) and clean spacing so the compiled PDF renders sharply on 1 page with zero raw LaTeX artifacts.
+6. Format clickable links safely using \\href{https://...}{display text}.
+7. Return ONLY raw LaTeX starting with \\documentclass and ending with \\end{document}. No markdown fences, no <think> text, and no commentary.${ocrContext}`;
 
   const outcome = await runTrackedNode(
     state,

@@ -1,6 +1,5 @@
 import crypto from "crypto";
 import mongoose from "mongoose";
-import { User } from "../models/users.model.js";
 import { Resume } from "../models/resumes.model.js";
 import { Job } from "../models/jobs.models.js";
 import { mainqueue } from "../bullmq/producer.js";
@@ -18,8 +17,22 @@ import { asynchandler } from "../utils/asynchandler.js";
 import { ApiError } from "../utils/apierror.js";
 import { Apiresponse } from "../utils/Apiresponse.js";
 
-const TOOL_CREDIT_COST = 1;
 const USER_TOOL_TYPES = ["ats-evaluation", "ats-enhancement", "roast"];
+
+const mapQueueState = (status) => {
+  switch (status) {
+    case "WAITING":
+      return "queued";
+    case "ACTIVE":
+      return "processing";
+    case "COMPLETED":
+      return "completed";
+    case "FAILED":
+      return "failed";
+    default:
+      return "queued";
+  }
+};
 
 const cleanupRequestFiles = (req) => {
   if (req.file?.path) safeUnlink(req.file.path);
@@ -32,27 +45,6 @@ const cleanupRequestFiles = (req) => {
       }
     }
   }
-};
-
-const reserveUserCredits = async (userId, cost) => {
-  if (!cost || cost <= 0) return User.findById(userId);
-  const existing = await User.findById(userId).select("isPro credits");
-  if (!existing) return null;
-  if (existing.isPro) return existing;
-
-  return User.findOneAndUpdate(
-    { _id: userId, credits: { $gte: cost } },
-    { $inc: { credits: -cost } },
-    { new: true }
-  );
-};
-
-const refundUserCredits = async (userId, cost) => {
-  if (!userId || !cost || cost <= 0) return;
-  await User.findOneAndUpdate(
-    { _id: userId, isPro: { $ne: true } },
-    { $inc: { credits: cost } }
-  );
 };
 
 const generateAutoResumeName = async (userId) => {
@@ -119,7 +111,6 @@ const enqueueToolJob = async ({
   jdImageUrl = null,
   targetRole = "",
   nodes = [],
-  creditCost = TOOL_CREDIT_COST,
   extraJobData = {},
 }) => {
   const jobUuid = crypto.randomUUID();
@@ -135,8 +126,6 @@ const enqueueToolJob = async ({
     inputMeta: {
       resumeName: resume.name || "",
       targetRole: String(targetRole || "").trim().slice(0, 120),
-      creditCost,
-      creditRefunded: false,
     },
     nodeProgress: buildInitialNodeProgress(nodes),
   });
@@ -161,10 +150,8 @@ const enqueueToolJob = async ({
       $set: {
         status: "FAILED",
         result: { error: err?.message || "Failed to enqueue job" },
-        "inputMeta.creditRefunded": true,
       },
     });
-    await refundUserCredits(userId, creditCost);
     throw err;
   }
 
@@ -178,12 +165,6 @@ const evaluateResume = asynchandler(async (req, res) => {
   if (!jdFile?.path) {
     cleanupRequestFiles(req);
     throw new ApiError(400, "Job Description image (jdImage) is required");
-  }
-
-  const chargedUser = await reserveUserCredits(req.user._id, TOOL_CREDIT_COST);
-  if (!chargedUser) {
-    cleanupRequestFiles(req);
-    throw new ApiError(402, "Insufficient credits for ATS evaluation");
   }
 
   try {
@@ -203,7 +184,6 @@ const evaluateResume = asynchandler(async (req, res) => {
       jdImageUrl: jdUpload.secure_url,
       targetRole: req.body?.targetRole || "",
       nodes: ATS_EVALUATOR_NODES,
-      creditCost: TOOL_CREDIT_COST,
     });
 
     return res.status(202).json(
@@ -211,19 +191,15 @@ const evaluateResume = asynchandler(async (req, res) => {
         202,
         {
           jobId: dbJob.jobId,
-          type: dbJob.type,
           resumeId: resume._id,
-          status: dbJob.status,
-          creditsRemaining: chargedUser.credits,
+          type: dbJob.type,
+          status: "queued",
         },
         "ATS evaluation queued"
       )
     );
   } catch (err) {
     cleanupRequestFiles(req);
-    if (!err?.message?.includes("Failed to enqueue")) {
-      await refundUserCredits(req.user._id, TOOL_CREDIT_COST);
-    }
     throw err;
   }
 });
@@ -236,12 +212,6 @@ const enhanceResume = asynchandler(async (req, res) => {
   if (mode === "jd-tailored" && !jdFile?.path) {
     cleanupRequestFiles(req);
     throw new ApiError(400, "jdImage is required when mode is jd-tailored");
-  }
-
-  const chargedUser = await reserveUserCredits(req.user._id, TOOL_CREDIT_COST);
-  if (!chargedUser) {
-    cleanupRequestFiles(req);
-    throw new ApiError(402, "Insufficient credits for resume enhancement");
   }
 
   try {
@@ -262,7 +232,6 @@ const enhanceResume = asynchandler(async (req, res) => {
       jdImageUrl: jdUpload?.secure_url || null,
       targetRole: req.body?.targetRole || "",
       nodes: mode === "jd-tailored" ? JD_ENHANCER_NODES : NORMAL_ENHANCER_NODES,
-      creditCost: TOOL_CREDIT_COST,
     });
 
     return res.status(202).json(
@@ -270,20 +239,16 @@ const enhanceResume = asynchandler(async (req, res) => {
         202,
         {
           jobId: dbJob.jobId,
+          resumeId: resume._id,
           type: dbJob.type,
           mode,
-          resumeId: resume._id,
-          status: dbJob.status,
-          creditsRemaining: chargedUser.credits,
+          status: "queued",
         },
         "Resume enhancement queued"
       )
     );
   } catch (err) {
     cleanupRequestFiles(req);
-    if (!err?.message?.includes("Failed to enqueue")) {
-      await refundUserCredits(req.user._id, TOOL_CREDIT_COST);
-    }
     throw err;
   }
 });
@@ -291,12 +256,6 @@ const enhanceResume = asynchandler(async (req, res) => {
 const roastResume = asynchandler(async (req, res) => {
   const resumeFile =
     req.file || req.files?.resume?.[0] || req.files?.resumeImage?.[0] || null;
-
-  const chargedUser = await reserveUserCredits(req.user._id, TOOL_CREDIT_COST);
-  if (!chargedUser) {
-    cleanupRequestFiles(req);
-    throw new ApiError(402, "Insufficient credits for resume roast");
-  }
 
   try {
     const resume = await resolveResumeSource(req, resumeFile);
@@ -306,7 +265,6 @@ const roastResume = asynchandler(async (req, res) => {
       resume,
       type: "roast",
       nodes: ROASTER_NODES,
-      creditCost: TOOL_CREDIT_COST,
     });
 
     return res.status(202).json(
@@ -314,19 +272,15 @@ const roastResume = asynchandler(async (req, res) => {
         202,
         {
           jobId: dbJob.jobId,
-          type: dbJob.type,
           resumeId: resume._id,
-          status: dbJob.status,
-          creditsRemaining: chargedUser.credits,
+          type: dbJob.type,
+          status: "queued",
         },
         "Resume roast queued"
       )
     );
   } catch (err) {
     cleanupRequestFiles(req);
-    if (!err?.message?.includes("Failed to enqueue")) {
-      await refundUserCredits(req.user._id, TOOL_CREDIT_COST);
-    }
     throw err;
   }
 });
@@ -342,9 +296,18 @@ const getJobById = asynchandler(async (req, res) => {
     throw new ApiError(404, "Job not found");
   }
 
-  return res
-    .status(200)
-    .json(new Apiresponse(200, { job }, "Job fetched successfully"));
+  return res.status(200).json(
+    new Apiresponse(
+      200,
+      {
+        job: {
+          ...job,
+          queueState: mapQueueState(job.status),
+        },
+      },
+      "Job fetched successfully"
+    )
+  );
 });
 
 const streamJobProgress = asynchandler(async (req, res) => {
@@ -376,6 +339,7 @@ const streamJobProgress = asynchandler(async (req, res) => {
     type: job.type,
     mode: job.mode,
     status: job.status,
+    queueState: mapQueueState(job.status),
     nodeProgress: job.nodeProgress || [],
     metrics: job.metrics || null,
     result: job.result || null,
@@ -499,7 +463,7 @@ const fetchPaginatedHistory = async (req, forcedType = null) => {
   ]);
 
   return {
-    items,
+    items: items.map((item) => ({ ...item, queueState: mapQueueState(item.status) })),
     pagination: {
       page,
       limit,
@@ -538,16 +502,58 @@ const getRoastHistory = asynchandler(async (req, res) => {
 });
 
 const getActiveJobs = asynchandler(async (req, res) => {
-  const jobs = await Job.find({
-    user: req.user._id,
-    status: { $in: ["WAITING", "ACTIVE"] },
-  })
-    .sort({ createdAt: -1 })
-    .lean();
+  const recentWindow = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const [inFlightJobs, recentFinishedJobs] = await Promise.all([
+    Job.find({
+      user: req.user._id,
+      status: { $in: ["WAITING", "ACTIVE"] },
+    })
+      .sort({ createdAt: -1 })
+      .populate("resume", "name imageUrl latexStatus extractionStatus")
+      .lean(),
+    Job.find({
+      user: req.user._id,
+      status: { $in: ["COMPLETED", "FAILED"] },
+      updatedAt: { $gte: recentWindow },
+    })
+      .sort({ updatedAt: -1 })
+      .limit(20)
+      .populate("resume", "name imageUrl latexStatus extractionStatus")
+      .lean(),
+  ]);
 
-  return res
-    .status(200)
-    .json(new Apiresponse(200, { jobs }, "Active jobs fetched successfully"));
+  const decorate = (job) => ({
+    jobId: job.jobId,
+    resumeId: job.resume?._id || job.resume || null,
+    resumeName: job.resume?.name || job.inputMeta?.resumeName || "",
+    type: job.type,
+    mode: job.mode || null,
+    status: mapQueueState(job.status),
+    rawStatus: job.status,
+    nodeProgress: job.nodeProgress || [],
+    error: job.status === "FAILED" ? job.result?.error || "Job failed" : null,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+  });
+
+  const queued = inFlightJobs.filter((j) => j.status === "WAITING").map(decorate);
+  const processing = inFlightJobs.filter((j) => j.status === "ACTIVE").map(decorate);
+  const completed = recentFinishedJobs.filter((j) => j.status === "COMPLETED").map(decorate);
+  const failed = recentFinishedJobs.filter((j) => j.status === "FAILED").map(decorate);
+
+  return res.status(200).json(
+    new Apiresponse(
+      200,
+      {
+        jobs: [...processing, ...queued, ...completed, ...failed],
+        queued,
+        processing,
+        completed,
+        failed,
+      },
+      "Active and recent jobs fetched successfully"
+    )
+  );
 });
 
 export {

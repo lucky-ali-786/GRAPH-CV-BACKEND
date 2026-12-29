@@ -1,5 +1,9 @@
 import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
-import { callAdaptionChat, parseModelJson, MODELS } from "../utils/adaptionClient.js";
+import {
+  callAdaptionJson,
+  MODELS,
+  STRICT_JSON_SYSTEM_PROMPT,
+} from "../utils/adaptionClient.js";
 import { evaluateResumeWithRegex } from "../utils/regexAtsEngine.js";
 import { runTrackedNode } from "../utils/usageMetrics.js";
 import { skillExtractorApp } from "./skillExtractor.js";
@@ -10,6 +14,20 @@ const ATS_EVALUATOR_NODES = [
   { node: "Deterministic_Regex_Scorer", label: "Running Regex ATS Engine" },
   { node: "ATS_Executive_Advisor", label: "Drafting Action Notes" },
 ];
+
+const JD_EXTRACTOR_SCHEMA = `{
+  "role_title": "string",
+  "experience_required": "string",
+  "mandatory_skills": ["string"],
+  "preferred_skills": ["string"],
+  "domain_keywords": ["string"],
+  "raw_jd_text": "Verbatim text read from the JD image"
+}`;
+
+const ADVISOR_SCHEMA = `{
+  "executive_summary": "Sharp 2 to 3 sentence executive summary grounded strictly in these regex findings",
+  "priority_fixes": ["Top 4 specific actionable fixes ordered by ROI"]
+}`;
 
 const EvaluatorState = Annotation.Root({
   id: Annotation({ reducer: (x, y) => y ?? x, default: () => "" }),
@@ -72,37 +90,27 @@ async function Ensure_Resume_Text(state) {
 }
 
 async function JD_Image_Extractor(state) {
-  const prompt = `Read the attached Job Description image accurately and extract structured requirements for deterministic regex ATS matching.
-Return ONLY raw valid JSON with no markdown code fences:
-{
-  "role_title": "",
-  "experience_required": "",
-  "mandatory_skills": [""],
-  "preferred_skills": [""],
-  "domain_keywords": [""],
-  "raw_jd_text": "Verbatim text read from the JD image"
-}`;
+  const prompt = `Read the attached Job Description image accurately and extract structured requirements for deterministic regex ATS matching.\n\nSCHEMA:\n${JD_EXTRACTOR_SCHEMA}`;
 
   const outcome = await runTrackedNode(
     state,
     "JD_Image_Extractor",
     "Extracting Job Description",
     () =>
-      callAdaptionChat({
+      callAdaptionJson({
+        label: "JD image extractor",
         model: MODELS.fastVision,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         imageDataUrl: state.jd_image,
         reasoningEffort: "none",
         maxCompletionTokens: 4096,
         temperature: 0.1,
+        schemaHint: JD_EXTRACTOR_SCHEMA,
       })
   );
 
-  const parsed = parseModelJson(outcome.text);
-  if (!parsed) {
-    throw new Error("JD image extractor returned invalid JSON");
-  }
-
+  const parsed = outcome.parsed || {};
   return {
     jd_requirements: {
       role_title: String(parsed.role_title || "").trim(),
@@ -154,27 +162,27 @@ SKILLS ONLY (NO PROJECT PROOF): ${JSON.stringify(regexResult.skills_only_keyword
 IMPACT METRICS: ${JSON.stringify(regexResult.impact_metrics || {})}
 CRITICAL FLAGS: ${JSON.stringify(regexResult.critical_flags || [])}
 
-Return ONLY raw valid JSON with no markdown code fences:
-{
-  "executive_summary": "Sharp 2 to 3 sentence executive summary grounded strictly in these regex findings",
-  "priority_fixes": ["Top 4 specific actionable fixes ordered by ROI"]
-}`;
+SCHEMA:
+${ADVISOR_SCHEMA}`;
 
   const outcome = await runTrackedNode(
     state,
     "ATS_Executive_Advisor",
     "Drafting Action Notes",
     () =>
-      callAdaptionChat({
+      callAdaptionJson({
+        label: "ATS executive advisor",
         model: MODELS.synthesizer,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         reasoningEffort: "none",
-        maxCompletionTokens: 2048,
+        maxCompletionTokens: 4096,
         temperature: 0.2,
+        schemaHint: ADVISOR_SCHEMA,
       })
   );
 
-  const advice = parseModelJson(outcome.text) || {
+  const advice = outcome.parsed || {
     executive_summary: "",
     priority_fixes: [],
   };

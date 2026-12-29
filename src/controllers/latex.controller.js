@@ -2,13 +2,11 @@ import crypto from "crypto";
 import mongoose from "mongoose";
 import { Resume } from "../models/resumes.model.js";
 import { Job } from "../models/jobs.models.js";
-import { User, mergeUserSkills, normalizeSkillCategory } from "../models/users.model.js";
+import { User } from "../models/users.model.js";
 import { mainqueue } from "../bullmq/producer.js";
-import { callAdaptionChat, MODELS } from "../utils/adaptionClient.js";
 import {
-  sanitizeLatexOutput,
   validateLatexStructure,
-  applySkillsToLatex,
+  extractConciseLatexError,
 } from "../utils/latexHelper.js";
 import { buildInitialNodeProgress } from "../utils/usageMetrics.js";
 import { LATEX_CONVERTER_NODES } from "../langgraph/latexConverter.js";
@@ -18,6 +16,7 @@ import { Apiresponse } from "../utils/Apiresponse.js";
 
 const DEFAULT_COMPILER_URL = "https://latex.ytotech.com/builds/sync";
 const COMPILER_TIMEOUT_MS = 25000;
+const MAX_LATEX_LENGTH = 200000;
 
 const sanitizeDownloadFilename = (rawName = "resume") => {
   const cleaned = String(rawName)
@@ -39,6 +38,92 @@ const validateCompilerUrl = (rawUrl) => {
     throw new ApiError(500, "LaTeX compiler URL must use HTTPS");
   }
   return parsed.toString();
+};
+
+const runRemotePdfCompile = async (latexToCompile, filenameBase, res) => {
+  const structure = validateLatexStructure(latexToCompile);
+  if (!structure.valid) {
+    return res.status(422).json({
+      success: false,
+      message: "LaTeX compilation failed",
+      errorLog: structure.warnings.join("\n"),
+    });
+  }
+
+  const compilerUrl = validateCompilerUrl(
+    process.env.LATEX_COMPILER_URL || DEFAULT_COMPILER_URL
+  );
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), COMPILER_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(compilerUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/pdf, application/json, text/plain",
+      },
+      body: JSON.stringify({
+        compiler: "pdflatex",
+        resources: [
+          {
+            main: true,
+            content: latexToCompile,
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+
+    const contentType = response.headers.get("content-type") || "";
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => "");
+      const conciseLog = extractConciseLatexError(errorText);
+      const isCompilerSyntaxError = response.status === 400 || response.status === 422;
+      return res.status(isCompilerSyntaxError ? 422 : 502).json({
+        success: false,
+        message: isCompilerSyntaxError
+          ? "LaTeX compilation failed"
+          : "PDF compiler service returned an error",
+        errorLog: conciseLog,
+      });
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+    const pdfBuffer = Buffer.from(arrayBuffer);
+    const isPdf =
+      pdfBuffer.length >= 4 &&
+      (contentType.includes("pdf") ||
+        pdfBuffer.subarray(0, 4).toString("ascii") === "%PDF");
+
+    if (!isPdf) {
+      const bodyText = pdfBuffer.toString("utf8");
+      return res.status(422).json({
+        success: false,
+        message: "LaTeX compilation failed",
+        errorLog: extractConciseLatexError(bodyText),
+      });
+    }
+
+    const safeName = sanitizeDownloadFilename(filenameBase);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${safeName}.pdf"`);
+    res.setHeader("Content-Length", String(pdfBuffer.length));
+    return res.status(200).send(pdfBuffer);
+  } catch (err) {
+    const isTimeout = err?.name === "AbortError";
+    return res.status(502).json({
+      success: false,
+      message: isTimeout
+        ? "PDF compilation timed out. Please try again."
+        : "Unable to reach PDF compiler service.",
+      errorLog: isTimeout ? "Remote pdflatex compiler timed out after 25s." : err?.message || "",
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
 };
 
 const importLatex = asynchandler(async (req, res) => {
@@ -91,9 +176,12 @@ const importLatex = asynchandler(async (req, res) => {
       new Apiresponse(
         202,
         {
+          jobId: activeJob?.jobId || null,
+          resumeId: resume._id,
+          type: "latex-convert",
+          status: activeJob?.status === "ACTIVE" ? "processing" : "queued",
           latexStatus: "GENERATING",
           cached: false,
-          jobId: activeJob?.jobId || null,
         },
         "LaTeX conversion is already in progress"
       )
@@ -129,9 +217,12 @@ const importLatex = asynchandler(async (req, res) => {
       new Apiresponse(
         202,
         {
+          jobId: activeJob?.jobId || null,
+          resumeId: resume._id,
+          type: "latex-convert",
+          status: activeJob?.status === "ACTIVE" ? "processing" : "queued",
           latexStatus: "GENERATING",
           cached: false,
-          jobId: activeJob?.jobId || null,
         },
         "LaTeX conversion is already in progress"
       )
@@ -148,8 +239,6 @@ const importLatex = asynchandler(async (req, res) => {
     resumeLinkUsed: claimed.imageUrl,
     inputMeta: {
       resumeName: claimed.name,
-      creditCost: 0,
-      creditRefunded: false,
     },
     nodeProgress: buildInitialNodeProgress(LATEX_CONVERTER_NODES),
   });
@@ -186,11 +275,14 @@ const importLatex = asynchandler(async (req, res) => {
     new Apiresponse(
       202,
       {
+        jobId: dbJob.jobId,
+        resumeId: claimed._id,
+        type: "latex-convert",
+        status: "queued",
         latexStatus: "GENERATING",
         cached: false,
-        jobId: dbJob.jobId,
       },
-      "One-time LaTeX conversion started"
+      "One-time LaTeX conversion queued"
     )
   );
 });
@@ -243,7 +335,7 @@ const saveLatex = asynchandler(async (req, res) => {
     throw new ApiError(400, "Non-empty latexCode string is required");
   }
 
-  if (latexCode.length > 200000) {
+  if (latexCode.length > MAX_LATEX_LENGTH) {
     throw new ApiError(400, "latexCode exceeds maximum allowed length");
   }
 
@@ -279,145 +371,7 @@ const saveLatex = asynchandler(async (req, res) => {
   );
 });
 
-const applySkills = asynchandler(async (req, res) => {
-  const { resumeId } = req.params;
-  if (!mongoose.isValidObjectId(resumeId)) {
-    throw new ApiError(400, "Invalid resumeId");
-  }
-
-  const skillsToAdd = Array.isArray(req.body?.skillsToAdd) ? req.body.skillsToAdd : [];
-  const skillsToRemove = Array.isArray(req.body?.skillsToRemove) ? req.body.skillsToRemove : [];
-
-  if (skillsToAdd.length === 0 && skillsToRemove.length === 0) {
-    throw new ApiError(400, "Provide skillsToAdd or skillsToRemove");
-  }
-
-  const resume = await Resume.findOne({ _id: resumeId, user: req.user._id });
-  if (!resume) {
-    throw new ApiError(404, "Resume not found");
-  }
-
-  if (!resume.latexCode || !resume.latexCode.trim()) {
-    throw new ApiError(
-      400,
-      "Resume has not been imported into the LaTeX editor yet. Call POST /import first."
-    );
-  }
-
-  let patchResult = applySkillsToLatex(resume.latexCode, {
-    skillsToAdd,
-    skillsToRemove,
-  });
-  let method = "deterministic";
-
-  if (!patchResult.appliedDeterministically) {
-    method = "llm-fallback";
-    const normalizedAddNames = skillsToAdd
-      .map((s) => (typeof s === "string" ? s : s?.name || "").trim())
-      .filter(Boolean);
-    const normalizedRemoveNames = skillsToRemove
-      .map((s) => (typeof s === "string" ? s : s?.name || "").trim())
-      .filter(Boolean);
-
-    const prompt = `Edit ONLY the Skills section of the LaTeX document below.
-Do NOT modify any other section, layout, macro, experience, project, or education line.
-ADD these skills (if not already present, avoiding duplicates and escaping LaTeX special characters): ${JSON.stringify(normalizedAddNames)}
-REMOVE these skills (if present, leaving no dangling commas): ${JSON.stringify(normalizedRemoveNames)}
-
-Return ONLY the complete raw LaTeX document from \\documentclass to \\end{document} with no markdown fences:
-
-${resume.latexCode}`;
-
-    const aiResponse = await callAdaptionChat({
-      model: MODELS.synthesizer,
-      prompt,
-      reasoningEffort: "none",
-      maxCompletionTokens: 4096,
-      temperature: 0.1,
-    });
-
-    const sanitized = sanitizeLatexOutput(aiResponse.text);
-    const check = validateLatexStructure(sanitized);
-    if (!sanitized || !check.valid) {
-      throw new ApiError(
-        502,
-        "Unable to safely patch the custom LaTeX skills section. Edit the Skills block manually."
-      );
-    }
-
-    patchResult = {
-      updatedLatex: sanitized,
-      appliedDeterministically: false,
-      addedSkills: normalizedAddNames,
-      removedSkills: normalizedRemoveNames,
-    };
-  }
-
-  const normalizedAddedObjects = skillsToAdd
-    .map((item) => ({
-      name: (typeof item === "string" ? item : item?.name || "").trim(),
-      category: normalizeSkillCategory(typeof item === "object" ? item?.category : "Other"),
-    }))
-    .filter((item) => item.name.length > 0);
-
-  const existingResumeSkills = new Set(
-    (resume.extractedSkills || []).map((s) => s.name.toLowerCase())
-  );
-  for (const item of normalizedAddedObjects) {
-    const lower = item.name.toLowerCase();
-    if (!existingResumeSkills.has(lower)) {
-      resume.extractedSkills.push(item);
-      existingResumeSkills.add(lower);
-    }
-  }
-
-  resume.latexCode = patchResult.updatedLatex;
-  resume.latexStatus = "READY";
-  resume.latexUpdatedAt = new Date();
-  await resume.save();
-
-  if (normalizedAddedObjects.length > 0) {
-    await mergeUserSkills(req.user._id, normalizedAddedObjects, resume._id, "manual");
-  }
-
-  const validation = validateLatexStructure(resume.latexCode);
-
-  return res.status(200).json(
-    new Apiresponse(
-      200,
-      {
-        latexCode: resume.latexCode,
-        addedSkills: patchResult.addedSkills,
-        removedSkills: patchResult.removedSkills,
-        method,
-        validation,
-      },
-      "Skills applied to LaTeX document"
-    )
-  );
-});
-
-const exportTex = asynchandler(async (req, res) => {
-  const { resumeId } = req.params;
-  if (!mongoose.isValidObjectId(resumeId)) {
-    throw new ApiError(400, "Invalid resumeId");
-  }
-
-  const resume = await Resume.findOne({ _id: resumeId, user: req.user._id }).lean();
-  if (!resume) {
-    throw new ApiError(404, "Resume not found");
-  }
-  if (!resume.latexCode || !resume.latexCode.trim()) {
-    throw new ApiError(404, "No LaTeX code found for this resume. Import it first.");
-  }
-
-  const safeName = sanitizeDownloadFilename(resume.name);
-  res.setHeader("Content-Type", "application/x-tex; charset=utf-8");
-  res.setHeader("Content-Disposition", `attachment; filename="${safeName}.tex"`);
-  return res.status(200).send(resume.latexCode);
-});
-
-const exportPdf = asynchandler(async (req, res) => {
+const compilePdfByResume = asynchandler(async (req, res) => {
   const { resumeId } = req.params;
   if (!mongoose.isValidObjectId(resumeId)) {
     throw new ApiError(400, "Invalid resumeId");
@@ -436,77 +390,29 @@ const exportPdf = asynchandler(async (req, res) => {
   if (!latexToCompile || !latexToCompile.trim()) {
     throw new ApiError(400, "No LaTeX code available to compile");
   }
-
-  const compilerUrl = validateCompilerUrl(
-    process.env.LATEX_COMPILER_URL || DEFAULT_COMPILER_URL
-  );
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), COMPILER_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(compilerUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/pdf",
-      },
-      body: JSON.stringify({
-        compiler: "pdflatex",
-        resources: [
-          {
-            main: true,
-            content: latexToCompile,
-          },
-        ],
-      }),
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      return res.status(502).json({
-        success: false,
-        message: "Remote PDF compilation failed. Export the .tex file and compile on Overleaf.",
-      });
-    }
-
-    const contentType = response.headers.get("content-type") || "";
-    const arrayBuffer = await response.arrayBuffer();
-    const pdfBuffer = Buffer.from(arrayBuffer);
-
-    if (
-      pdfBuffer.length < 4 ||
-      (!contentType.includes("pdf") && pdfBuffer.subarray(0, 4).toString("ascii") !== "%PDF")
-    ) {
-      return res.status(502).json({
-        success: false,
-        message: "Compiler did not return a valid PDF. Export the .tex file and compile on Overleaf.",
-      });
-    }
-
-    const safeName = sanitizeDownloadFilename(resume.name);
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `attachment; filename="${safeName}.pdf"`);
-    res.setHeader("Content-Length", String(pdfBuffer.length));
-    return res.status(200).send(pdfBuffer);
-  } catch (err) {
-    const isTimeout = err?.name === "AbortError";
-    return res.status(502).json({
-      success: false,
-      message: isTimeout
-        ? "PDF compilation timed out. Export the .tex file and compile on Overleaf."
-        : "Unable to reach PDF compiler service. Export the .tex file and compile on Overleaf.",
-    });
-  } finally {
-    clearTimeout(timeout);
+  if (latexToCompile.length > MAX_LATEX_LENGTH) {
+    throw new ApiError(400, "latexCode exceeds maximum allowed length");
   }
+
+  return runRemotePdfCompile(latexToCompile, resume.name || "resume", res);
+});
+
+const compilePdfRaw = asynchandler(async (req, res) => {
+  const { latexCode, filename } = req.body || {};
+  if (typeof latexCode !== "string" || !latexCode.trim()) {
+    throw new ApiError(400, "Non-empty latexCode string is required");
+  }
+  if (latexCode.length > MAX_LATEX_LENGTH) {
+    throw new ApiError(400, "latexCode exceeds maximum allowed length");
+  }
+
+  return runRemotePdfCompile(latexCode, filename || "resume", res);
 });
 
 export {
   importLatex,
   getLatexState,
   saveLatex,
-  applySkills,
-  exportTex,
-  exportPdf,
+  compilePdfByResume,
+  compilePdfRaw,
 };

@@ -1,24 +1,22 @@
 # Graph CV Backend (Decoupled Profile-First Architecture)
 
-Node.js (Express 5, ES Modules) backend powered by MongoDB/Mongoose, Redis/BullMQ, LangGraph, Cloudinary, deterministic Regex ATS scoring, lazy one-time LaTeX import/editing, and Adaption AI.
+Node.js (Express 5, ES Modules) backend powered by MongoDB/Mongoose, Redis/BullMQ, LangGraph, Cloudinary, deterministic Regex ATS scoring, lazy one-time LaTeX import/editing with clean PDF compilation, and Adaption AI.
 
-## Decoupled Product Flow
+## Key Features
 
-1. **Profile & Resume Vault (`POST /api/v1/resumes`)**
-   Saves a named resume image to the user's profile and runs only fast Vision OCR + Skills extraction (`resume-skill-extract`), deduplicating extracted skills into `User.skills`. Never chains ATS evaluation, enhancement, roasting, or LaTeX conversion. `latexStatus` starts as `NOT_GENERATED`.
-2. **Independent On-Demand Tools**
-   - **Regex ATS Evaluator (`POST /api/v1/uploads/evaluate`)**: Reuses cached OCR text (or extracts from a newly uploaded image) plus a JD image for deterministic weighted regex scoring (`45%` mandatory, `20%` preferred, `20%` impact, `15%` structure) and executive advisor notes.
-   - **Dual-Mode ATS Enhancer (`POST /api/v1/uploads/enhance`)**: Supports `mode=normal` (no JD required) and `mode=jd-tailored` (requires `jdImage`; cross-references missing JD skills against `User.skills` to return `marked_skills_to_add`, `true_skill_gaps`, and `bullet_diffs`).
-   - **LaTeX Editor (`POST /api/v1/latex/:resumeId/import`)**: Converts the resume image to Overleaf-compatible LaTeX only on first import and caches it on `Resume.latexCode`. Subsequent imports return the cached document immediately. Supports saving edits, deterministic/fallback skill patching (`apply-skills`), `.tex` download, and remote `.pdf` compilation.
-   - **Resume Roaster (`POST /api/v1/uploads/roast` & `/upload`)**: Witty roast with `headline_burn` and `section_burns`.
+- **Clean Email/Password Auth**: No `username` field anywhere; legacy `username_1` unique index is safely dropped on MongoDB startup. Expired or invalid JWTs always return `401` with `{ success: false, code: "TOKEN_EXPIRED", message: "Session expired. Please sign in again." }` and clear auth cookies.
+- **Hardened LLM JSON Parsing**: All JSON-returning AI pipelines use `callAdaptionJson` with `response_format: { type: "json_object" }` (and automatic fallback), `parseLLMJson` (strips `<think>...</think>` and markdown fences, extracts balanced JSON, repairs trailing commas and unescaped newlines/control chars), one automatic LLM JSON-repair retry, and diagnostic head/tail logging on failure.
+- **No Credits or Payments**: All resume uploads and AI tools are immediately available and non-blocking.
+- **Concurrent Job Queue**: All async jobs immediately return `202 Accepted` with `{ jobId, resumeId, type, status: "queued" }` and run concurrently with BullMQ worker `concurrency: 3`.
+- **Clean PDF Compilation**: Users edit LaTeX manually and compile to binary PDF via remote `pdflatex` with standard TeX Live packages only and clean `422` syntax error logs.
 
 ## Route Groups
 
-- **Auth, Profile & Skills (`/api/v1/users`)**: `POST /register`, `POST /login`, `POST /logout`, `GET /getcurrentuser`, `GET /profile`, `PATCH /profile`, `POST /skills`, `PUT /skills`, `DELETE /skills/:skillName`
+- **Auth, Profile & Skills (`/api/v1/users`)**: `POST /register` (`{ name, email, password }`), `POST /login` (`{ email, password }`), `POST /logout`, `GET /getcurrentuser`, `GET /profile`, `PATCH /profile` (`{ name }`), `POST /skills`, `PUT /skills`, `DELETE /skills/:skillName`
 - **Resume Vault (`/api/v1/resumes`)**: `POST /`, `GET /`, `GET /:resumeId`, `PATCH /:resumeId`, `DELETE /:resumeId`, `POST /:resumeId/re-extract-skills`
-- **LaTeX Editor (`/api/v1/latex`)**: `POST /:resumeId/import`, `GET /:resumeId`, `PUT /:resumeId`, `POST /:resumeId/apply-skills`, `GET /:resumeId/export/tex`, `POST /:resumeId/export/pdf`
+- **LaTeX Editor (`/api/v1/latex`)**: `POST /compile` (`{ latexCode }`), `POST /:resumeId/import`, `GET /:resumeId`, `PUT /:resumeId`, `POST /:resumeId/compile-pdf`, `POST /:resumeId/export/pdf`
 - **Tools, Jobs & SSE (`/api/v1/uploads`)**: `POST /evaluate`, `POST /enhance`, `POST /roast`, `POST /upload`, `GET /jobs/:jobId`, `GET /jobs/:jobId/stream`, `GET /history`, `GET /history/evaluations`, `GET /history/enhancements`, `GET /history/roasts`, `GET /active/jobs`
-- **Payments (`/payments`)**: `POST /verify`
+- **Active Jobs Overview**: `GET /api/v1/jobs/active`
 - **Health & Docs**: `GET /`, `GET /health`, `GET /api-docs`
 
 ## Scripts
@@ -30,4 +28,4 @@ Node.js (Express 5, ES Modules) backend powered by MongoDB/Mongoose, Redis/BullM
 
 ## Environment Variables
 
-See `.env.example` for all required and optional variables (`MONGO_URL` / `MONGODB_URI`, `REDIS_URL` or `REDIS_HOST`/`REDIS_PORT`/`REDIS_USERNAME`/`REDIS_PASSWORD`, `ACCESS_TOKEN_SECRET`, `REFRESH_TOKEN_SECRET`, `CLOUDINARY_*`, `ADAPTION_API_KEY`, `ADAPTION_VISION_MODEL`, `ADAPTION_DEEP_MODEL`, `ADAPTION_SYNTH_MODEL`, `LATEX_COMPILER_URL`).
+See `.env.example` for all required and optional variables.

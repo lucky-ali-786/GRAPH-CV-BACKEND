@@ -70,8 +70,6 @@ const JobSchema = new Schema(
     inputMeta: {
       resumeName: { type: String, default: "" },
       targetRole: { type: String, default: "" },
-      creditCost: { type: Number, default: 0 },
-      creditRefunded: { type: Boolean, default: false },
     },
     nodeProgress: {
       type: [NodeProgressSchema],

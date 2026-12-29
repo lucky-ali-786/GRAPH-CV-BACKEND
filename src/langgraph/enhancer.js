@@ -1,5 +1,10 @@
 import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
-import { callAdaptionChat, parseModelJson, MODELS } from "../utils/adaptionClient.js";
+import {
+  callAdaptionChat,
+  callAdaptionJson,
+  MODELS,
+  STRICT_JSON_SYSTEM_PROMPT,
+} from "../utils/adaptionClient.js";
 import { evaluateResumeWithRegex } from "../utils/regexAtsEngine.js";
 import { runTrackedNode } from "../utils/usageMetrics.js";
 import { skillExtractorApp } from "./skillExtractor.js";
@@ -16,6 +21,61 @@ const JD_ENHANCER_NODES = [
   { node: "JD_Tailored_Strategist", label: "Planning Tailored Rewrites" },
   { node: "JD_Enhancer_Synthesizer", label: "Building Marked Skills & Diffs" },
 ];
+
+const NORMAL_SCHEMA_HINT = `{
+  "mode": "normal",
+  "experience_upgrades": ["string"],
+  "project_upgrades": ["string"],
+  "achievement_upgrades": ["string"],
+  "bullet_diffs": [
+    {
+      "section": "Experience" | "Projects" | "Achievements",
+      "original": "string",
+      "rewritten": "string",
+      "latex_item": "\\\\resumeItem{...}",
+      "reason": "string"
+    }
+  ],
+  "general_ats_advice": "2 concise evidence-based sentences"
+}`;
+
+const JD_SCHEMA_HINT = `{
+  "mode": "jd-tailored",
+  "jd_role_title": "string",
+  "current_regex_ats_score": 0,
+  "projected_ats_score_after_edits": 0,
+  "marked_skills_to_add": [
+    {
+      "name": "string",
+      "category": "Languages" | "Frameworks & Libraries" | "Databases" | "Cloud & DevOps" | "Tools & Platforms" | "Core CS & Concepts" | "Other",
+      "priority": "mandatory" | "preferred",
+      "in_user_profile": true,
+      "recommended_action": "add_to_latex",
+      "reason": "string"
+    }
+  ],
+  "true_skill_gaps": [
+    {
+      "name": "string",
+      "priority": "mandatory" | "preferred",
+      "note": "Not verified in profile or resume; avoid fabricating"
+    }
+  ],
+  "experience_upgrades": ["string"],
+  "project_upgrades": ["string"],
+  "achievement_upgrades": ["string"],
+  "bullet_diffs": [
+    {
+      "section": "Experience" | "Projects" | "Achievements",
+      "original": "string",
+      "rewritten": "string",
+      "matched_jd_keywords": ["string"],
+      "latex_item": "\\\\resumeItem{...}",
+      "reason": "string"
+    }
+  ],
+  "general_ats_advice": "string"
+}`;
 
 const NormalEnhancerState = Annotation.Root({
   id: Annotation({ reducer: (x, y) => y ?? x, default: () => "" }),
@@ -99,48 +159,33 @@ async function Achievements_Enhancer(state) {
 }
 
 async function Normal_Synthesizer(state) {
-  const prompt = `Synthesize these resume enhancement notes into strict JSON.
+  const prompt = `Synthesize these resume enhancement notes into strict JSON matching the schema below.
+Keep every bullet concise and ensure all double quotes and backslashes inside strings are properly escaped.
+
 ${state.enhancements.join("\n\n---\n\n")}
 
-Return ONLY raw valid JSON with no markdown code fences:
-{
-  "mode": "normal",
-  "experience_upgrades": [""],
-  "project_upgrades": [""],
-  "achievement_upgrades": [""],
-  "bullet_diffs": [
-    {
-      "section": "Experience" | "Projects" | "Achievements",
-      "original": "",
-      "rewritten": "",
-      "latex_item": "\\\\resumeItem{...}",
-      "reason": ""
-    }
-  ],
-  "general_ats_advice": "2 concise evidence-based sentences"
-}`;
+SCHEMA:
+${NORMAL_SCHEMA_HINT}`;
 
   const outcome = await runTrackedNode(
     state,
     "Normal_Synthesizer",
     "Synthesizing Upgrades",
     () =>
-      callAdaptionChat({
+      callAdaptionJson({
+        label: "Normal enhancer synthesizer",
         model: MODELS.synthesizer,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         reasoningEffort: "none",
-        maxCompletionTokens: 4096,
+        maxCompletionTokens: 6144,
         temperature: 0.2,
+        schemaHint: NORMAL_SCHEMA_HINT,
       })
   );
 
-  const parsed = parseModelJson(outcome.text);
-  if (!parsed) {
-    throw new Error("Normal enhancer synthesizer returned invalid JSON");
-  }
-
   return {
-    final_result: { ...parsed, mode: "normal" },
+    final_result: { ...outcome.parsed, mode: "normal" },
     usageLogs: [outcome.usageLog],
   };
 }
@@ -203,23 +248,27 @@ async function JD_Extract_And_Regex_Gap_Check(state) {
         resumeSections = ocrOut.extracted?.sections || {};
       }
 
-      const jdMeta = await callAdaptionChat({
+      const jdSchema = `{
+  "role_title": "string",
+  "mandatory_skills": ["string"],
+  "preferred_skills": ["string"],
+  "domain_keywords": ["string"],
+  "raw_jd_text": "string"
+}`;
+
+      const jdMeta = await callAdaptionJson({
+        label: "JD enhancer requirement extractor",
         model: MODELS.fastVision,
-        prompt: `Extract structured JD requirements from this image. Return ONLY raw valid JSON:
-{
-  "role_title": "",
-  "mandatory_skills": [""],
-  "preferred_skills": [""],
-  "domain_keywords": [""],
-  "raw_jd_text": ""
-}`,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
+        prompt: `Extract structured JD requirements from this image.\n\nSCHEMA:\n${jdSchema}`,
         imageDataUrl: state.jd_image,
         reasoningEffort: "none",
         maxCompletionTokens: 4096,
         temperature: 0.1,
+        schemaHint: jdSchema,
       });
 
-      const parsedJd = parseModelJson(jdMeta.text) || {};
+      const parsedJd = jdMeta.parsed || {};
       jdRequirements = {
         role_title: String(parsedJd.role_title || "").trim(),
         mandatory_skills: Array.isArray(parsedJd.mandatory_skills) ? parsedJd.mandatory_skills : [],
@@ -309,7 +358,8 @@ Produce:
 
 async function JD_Enhancer_Synthesizer(state) {
   const currentScore = Number(state.regex_result?.overall_score) || 0;
-  const prompt = `Synthesize the following JD-tailored resume strategy into strict JSON.
+  const prompt = `Synthesize the following JD-tailored resume strategy into strict JSON matching the schema below.
+Ensure every double quote and backslash inside strings is properly escaped.
 
 ROLE: ${state.jd_requirements?.role_title || ""}
 CURRENT REGEX ATS SCORE: ${currentScore}
@@ -319,69 +369,31 @@ ${JSON.stringify(state.gap_cross_ref)}
 STRATEGY:
 ${state.strategy_text}
 
-Return ONLY raw valid JSON with no markdown code fences:
-{
-  "mode": "jd-tailored",
-  "jd_role_title": "",
-  "current_regex_ats_score": ${currentScore},
-  "projected_ats_score_after_edits": 0,
-  "marked_skills_to_add": [
-    {
-      "name": "",
-      "category": "Languages" | "Frameworks & Libraries" | "Databases" | "Cloud & DevOps" | "Tools & Platforms" | "Core CS & Concepts" | "Other",
-      "priority": "mandatory" | "preferred",
-      "in_user_profile": true,
-      "recommended_action": "add_to_latex",
-      "reason": ""
-    }
-  ],
-  "true_skill_gaps": [
-    {
-      "name": "",
-      "priority": "mandatory" | "preferred",
-      "note": "Not verified in profile or resume; avoid fabricating"
-    }
-  ],
-  "experience_upgrades": [""],
-  "project_upgrades": [""],
-  "achievement_upgrades": [""],
-  "bullet_diffs": [
-    {
-      "section": "Experience" | "Projects" | "Achievements",
-      "original": "",
-      "rewritten": "",
-      "matched_jd_keywords": [""],
-      "latex_item": "\\\\resumeItem{...}",
-      "reason": ""
-    }
-  ],
-  "general_ats_advice": ""
-}`;
+SCHEMA:
+${JD_SCHEMA_HINT}`;
 
   const outcome = await runTrackedNode(
     state,
     "JD_Enhancer_Synthesizer",
     "Building Marked Skills & Diffs",
     () =>
-      callAdaptionChat({
+      callAdaptionJson({
+        label: "JD enhancer synthesizer",
         model: MODELS.synthesizer,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         reasoningEffort: "none",
-        maxCompletionTokens: 4096,
+        maxCompletionTokens: 6144,
         temperature: 0.2,
+        schemaHint: JD_SCHEMA_HINT,
       })
   );
 
-  const parsed = parseModelJson(outcome.text);
-  if (!parsed) {
-    throw new Error("JD enhancer synthesizer returned invalid JSON");
-  }
-
   return {
     final_result: {
-      ...parsed,
+      ...outcome.parsed,
       mode: "jd-tailored",
-      jd_role_title: parsed.jd_role_title || state.jd_requirements?.role_title || "",
+      jd_role_title: outcome.parsed.jd_role_title || state.jd_requirements?.role_title || "",
       current_regex_ats_score: currentScore,
     },
     usageLogs: [outcome.usageLog],

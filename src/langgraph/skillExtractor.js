@@ -1,11 +1,31 @@
 import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
-import { callAdaptionChat, parseModelJson, MODELS } from "../utils/adaptionClient.js";
+import {
+  callAdaptionJson,
+  MODELS,
+  STRICT_JSON_SYSTEM_PROMPT,
+} from "../utils/adaptionClient.js";
 import { normalizeSkillCategory } from "../models/users.model.js";
 import { runTrackedNode } from "../utils/usageMetrics.js";
 
 const SKILL_EXTRACTOR_NODES = [
   { node: "Vision_OCR_And_Skill_Extractor", label: "Extracting Text & Skills" },
 ];
+
+const SKILL_EXTRACTOR_SCHEMA = `{
+  "extracted_text": "Full top-to-bottom verbatim text of the resume",
+  "sections": {
+    "header": "Name, contact info, links",
+    "summary": "Summary or objective if present",
+    "experience": "All work experience / internship text",
+    "projects": "All projects text",
+    "skills": "Verbatim skills section text",
+    "education": "All education text",
+    "achievements": "Certifications, awards, extracurriculars"
+  },
+  "skills": [
+    { "name": "Node.js", "category": "Frameworks & Libraries" }
+  ]
+}`;
 
 const SkillExtractorState = Annotation.Root({
   id: Annotation({ reducer: (x, y) => y ?? x, default: () => "" }),
@@ -51,43 +71,29 @@ async function Vision_OCR_And_Skill_Extractor(state) {
   const prompt = `Perform verbatim OCR on the attached resume image and extract the candidate's technical skills accurately.
 Do NOT evaluate, roast, rewrite, or generate LaTeX.
 Categorize every extracted skill into one of: "Languages", "Frameworks & Libraries", "Databases", "Cloud & DevOps", "Tools & Platforms", "Core CS & Concepts", "Other".
-Return ONLY raw valid JSON with no markdown fences:
-{
-  "extracted_text": "Full top-to-bottom verbatim text of the resume",
-  "sections": {
-    "header": "Name, contact info, links",
-    "summary": "Summary or objective if present",
-    "experience": "All work experience / internship text",
-    "projects": "All projects text",
-    "skills": "Verbatim skills section text",
-    "education": "All education text",
-    "achievements": "Certifications, awards, extracurriculars"
-  },
-  "skills": [
-    { "name": "Node.js", "category": "Frameworks & Libraries" }
-  ]
-}`;
+
+SCHEMA:
+${SKILL_EXTRACTOR_SCHEMA}`;
 
   const outcome = await runTrackedNode(
     state,
     "Vision_OCR_And_Skill_Extractor",
     "Extracting Text & Skills",
     () =>
-      callAdaptionChat({
+      callAdaptionJson({
+        label: "Skill extractor",
         model: MODELS.fastVision,
+        systemPrompt: STRICT_JSON_SYSTEM_PROMPT,
         prompt,
         imageDataUrl: state.resume_image,
         reasoningEffort: "none",
         maxCompletionTokens: 4096,
         temperature: 0.1,
+        schemaHint: SKILL_EXTRACTOR_SCHEMA,
       })
   );
 
-  const parsed = parseModelJson(outcome.text);
-  if (!parsed) {
-    throw new Error("Skill extractor returned invalid JSON");
-  }
-
+  const parsed = outcome.parsed || {};
   return {
     extracted: {
       extracted_text: String(parsed.extracted_text || "").trim(),

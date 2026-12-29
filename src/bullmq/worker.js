@@ -92,29 +92,6 @@ const finalizeJob = async (bullJob, result, usageLogs, startedAt, extraFields = 
   return result;
 };
 
-const refundCreditsOnFinalFailure = async (bullJob) => {
-  const filter = findJobFilter(bullJob);
-  const jobDoc = await Job.findOneAndUpdate(
-    {
-      ...filter,
-      "inputMeta.creditRefunded": { $ne: true },
-    },
-    {
-      $set: { "inputMeta.creditRefunded": true },
-    },
-    { new: false }
-  );
-
-  if (!jobDoc) return;
-  const creditCost = Number(jobDoc.inputMeta?.creditCost ?? 0) || 0;
-  if (creditCost <= 0 || !jobDoc.user) return;
-
-  await User.findOneAndUpdate(
-    { _id: jobDoc.user, isPro: { $ne: true } },
-    { $inc: { credits: creditCost } }
-  );
-};
-
 const markResumeStatusOnFailure = async (bullJob, errorMessage) => {
   const resumeId = bullJob?.data?.resumeId;
   if (!resumeId) return;
@@ -173,7 +150,6 @@ const handleJobFailure = async (bullJob, err) => {
       },
     });
     await markResumeStatusOnFailure(bullJob, errorMessage);
-    await refundCreditsOnFinalFailure(bullJob);
     await emitJobProgress(dbJobId, jobId, {
       event: "job_failed",
       overallStatus: "FAILED",
@@ -502,7 +478,7 @@ const startWorkerService = async () => {
     ? new Worker("roast-queue", processJobInline, {
         connection,
         lockDuration: 150000,
-        concurrency: 2,
+        concurrency: 3,
       })
     : null;
 
