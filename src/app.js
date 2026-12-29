@@ -8,6 +8,7 @@ import usersRouter from "./routes/users.routes.js";
 import resumesRouter from "./routes/resumes.routes.js";
 import latexRouter from "./routes/latex.routes.js";
 import uploadsRouter from "./routes/uploads.routes.js";
+import ossRouter from "./routes/oss.routes.js";
 import {
   VerifyJwt,
   sendTokenExpiredResponse,
@@ -51,6 +52,7 @@ app.get("/", (req, res) => {
       resumes: "/api/v1/resumes",
       latex: "/api/v1/latex",
       uploads: "/api/v1/uploads",
+      oss: "/api/v1/oss",
       jobs: "/api/v1/jobs/active",
       health: "/health",
     },
@@ -72,6 +74,7 @@ app.use("/api/v1/users", usersRouter);
 app.use("/api/v1/resumes", resumesRouter);
 app.use("/api/v1/latex", latexRouter);
 app.use("/api/v1/uploads", uploadsRouter);
+app.use("/api/v1/oss", ossRouter);
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 
 app.use((err, req, res, next) => {
